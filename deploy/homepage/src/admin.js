@@ -63,6 +63,9 @@ export function initAdmin(pane) {
   let busyService = '';
   let services = [];
   let auditItems = [];
+  let deploy = null;
+  let deployLog = [];
+  let deployBusy = false;
   let query = '';
   let filter = 'all';
   let updatedAt = '';
@@ -219,13 +222,56 @@ export function initAdmin(pane) {
 
     const error = h('div', 'hx-admin-error', '');
     error.hidden = true;
+
+    const deploySection = h('div', 'hx-admin-deploy', '');
+    const deployRow = h('div', 'hx-admin-row', '');
+    const deployMain = h('div', 'hx-admin-main', '');
+    const deployName = h('div', 'hx-admin-name', 'Deploy do Aldebaran');
+    const deployMeta = h('div', 'hx-admin-meta', '');
+    const deployState = h('span', 'hx-admin-tone--neutral', 'ocioso');
+    deployMeta.append(
+      h('span', '', 'app Android'),
+      h('span', 'hx-admin-sep', '·'),
+      deployState
+    );
+    const deployMessage = h(
+      'div',
+      'hx-admin-meta hx-admin-meta--muted',
+      'git pull + build + publish'
+    );
+    deployMain.append(deployName, deployMeta, deployMessage);
+    const deployActions = h('div', 'hx-admin-actions', '');
+    const deployBtn = btn('Deploy do app', 'hx-btn-primary', () => triggerDeploy());
+    const deployLogBtn = btn('Log', '', () => toggleDeployLog());
+    deployActions.append(deployBtn, deployLogBtn);
+    deployRow.append(deployMain, deployActions);
+    const deployLogNode = h('pre', 'hx-admin-deploy-log', '');
+    deployLogNode.hidden = true;
+    deploySection.append(deployRow, deployLogNode);
+
     const list = h('div', 'hx-admin-list', '');
     const auditTitle = h('h3', 'hx-admin-section-title', 'Ações recentes');
     const audit = h('div', 'hx-admin-audit', '');
-    root.append(head, summary, toolbar, error, list, auditTitle, audit);
+    root.append(head, deploySection, summary, toolbar, error, list, auditTitle, audit);
     pane.appendChild(root);
 
-    refs = { root, summary, toolbar, search, select, updated, error, list, audit, refresh };
+    refs = {
+      root,
+      summary,
+      toolbar,
+      search,
+      select,
+      updated,
+      error,
+      list,
+      audit,
+      refresh,
+      deployState,
+      deployMessage,
+      deployBtn,
+      deployLogBtn,
+      deployLog: deployLogNode,
+    };
     load(false);
   }
 
@@ -335,6 +381,8 @@ export function initAdmin(pane) {
       } else if (item.event === 'action') {
         const labels = { start: 'Iniciar', stop: 'Parar', restart: 'Reiniciar' };
         text = `${labels[item.action] || item.action} ${item.service}`;
+      } else if (item.event === 'deploy') {
+        text = item.state ? `Deploy do app (${deployLabel(item.state)})` : 'Deploy do app';
       } else {
         text = item.event || 'evento';
       }
@@ -355,11 +403,89 @@ export function initAdmin(pane) {
     refs.error.textContent = lastError;
   }
 
+  function deployTone(state) {
+    if (state === 'success') return 'ok';
+    if (state === 'failed') return 'bad';
+    if (state === 'starting' || state === 'running') return 'warn';
+    return 'neutral';
+  }
+
+  function deployLabel(state) {
+    const labels = {
+      idle: 'ocioso',
+      starting: 'iniciando',
+      running: 'rodando',
+      success: 'ok',
+      failed: 'falhou',
+      unknown: 'desconhecido',
+    };
+    return labels[state] || state || 'ocioso';
+  }
+
+  function renderDeploy() {
+    if (!refs || !refs.deployState) return;
+    const state = (deploy && deploy.state) || 'idle';
+    const version = deploy && deploy.version ? `versão ${deploy.version}` : '';
+    const when = deploy && deploy.updated_at
+      ? new Date(deploy.updated_at).toLocaleString()
+      : '';
+    refs.deployState.textContent = deployLabel(state);
+    refs.deployState.className = 'hx-admin-tone--' + deployTone(state);
+    refs.deployMessage.textContent = [
+      deploy && deploy.message,
+      version,
+      when,
+    ].filter(Boolean).join(' · ') || 'git pull + build + publish';
+    const busy = state === 'starting' || state === 'running';
+    refs.deployBtn.disabled = busy || deployBusy;
+    refs.deployBtn.textContent = busy ? 'Deploy em andamento...' : 'Deploy do app';
+    refs.deployLogBtn.disabled = !deployLog.length;
+    if (!refs.deployLog.hidden) {
+      refs.deployLog.textContent = deployLog.join('\n') || 'sem log ainda';
+    }
+  }
+
+  function toggleDeployLog() {
+    if (!refs) return;
+    refs.deployLog.hidden = !refs.deployLog.hidden;
+    refs.deployLogBtn.textContent = refs.deployLog.hidden ? 'Log' : 'Ocultar log';
+    if (!refs.deployLog.hidden) {
+      refs.deployLog.textContent = deployLog.join('\n') || 'sem log ainda';
+      refs.deployLog.scrollTop = refs.deployLog.scrollHeight;
+    }
+  }
+
+  async function triggerDeploy() {
+    if (deployBusy) return;
+    const ok = window.confirm(
+      'Rodar git pull + build + publicar o Aldebaran agora?\n\n' +
+      'O build pode levar vários minutos.'
+    );
+    if (!ok) return;
+    deployBusy = true;
+    renderDeploy();
+    try {
+      await api('/admin/deploy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: 'deploy' }),
+      });
+      toast('Deploy iniciado.');
+      setTimeout(() => { if (unlocked) load(true); }, 1000);
+    } catch (error) {
+      toast('Falha: ' + accessError(error), false);
+    } finally {
+      deployBusy = false;
+      renderDeploy();
+    }
+  }
+
   function renderData() {
     if (!refs) return;
     renderSummary();
     renderList();
     renderAudit();
+    renderDeploy();
     refs.updated.textContent = updatedAt
       ? 'atualizado ' + new Date(updatedAt).toLocaleTimeString()
       : 'atualizando...';
@@ -374,12 +500,15 @@ export function initAdmin(pane) {
       refs.refresh.textContent = 'Atualizando...';
     }
     try {
-      const [servicesPayload, auditPayload] = await Promise.all([
+      const [servicesPayload, auditPayload, deployPayload] = await Promise.all([
         api('/admin/services'),
         api('/admin/audit?limit=8'),
+        api('/admin/deploy?lines=80').catch(() => ({ deploy: null, log_tail: [] })),
       ]);
       services = servicesPayload.services || [];
       auditItems = auditPayload.items || [];
+      deploy = deployPayload.deploy || null;
+      deployLog = deployPayload.log_tail || [];
       updatedAt = servicesPayload.generated_at || new Date().toISOString();
       renderError('');
       renderData();

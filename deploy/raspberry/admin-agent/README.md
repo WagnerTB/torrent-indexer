@@ -8,7 +8,8 @@ configuração dos serviços.
 
 - Lista os containers do projeto Compose `media` e mostra estado, health,
   uptime, imagem e portas.
-- Ações permitidas: `start`, `stop` e `restart`.
+- Ações permitidas: `start`, `stop`, `restart` e o **deploy do app Aldebaran**
+  (via SSH restrito a um único script no host).
 - Serviços protegidos: `admin-agent`, `docker-socket-proxy` e `autoheal`.
 - Sem `exec`, imagens, volumes, redes, compose ou `.env`.
 - Acesso somente pela LAN, com senha dedicada e auditoria.
@@ -27,6 +28,11 @@ configuração dos serviços.
   trocar o arquivo não exige restart.
 - Após 5 falhas de senha por minuto, o IP fica bloqueado por 1 minuto.
 - Toda ação e falha de autenticação vai para `state/admin-audit.jsonl`.
+- O deploy do Aldebaran usa uma chave SSH separada, com
+  `restrict,command=".../deploy-request.sh"` no `authorized_keys` do host. A
+  chave só executa esse script; não abre shell, não encaminha portas e não
+  aceita comandos arbitrários. O corpo do request só aceita
+  `{"confirm": "deploy"}`.
 
 O proxy permite `GET /containers/*` (incluindo inspect) porque a API do Docker
 não separa "listar" de "inspecionar" nessa imagem. Por isso ele só existe na
@@ -60,6 +66,12 @@ Variáveis principais (já definidas no compose versionado):
 | `DOCKER_URL` | `http://docker-socket-proxy:2375` | proxy interno |
 | `COMPOSE_PROJECT` | `media` | projeto Compose gerenciado |
 | `AUDIT_FILE` | `/state/admin-audit.jsonl` | auditoria |
+| `ADMIN_DEPLOY_KEY_PATH` | `<ADMIN_DEPLOY_KEY_PATH>` | chave privada do deploy no host (compose) |
+| `DEPLOY_SSH_TARGET` | `wagner@<LAN_IP>` | destino do SSH restrito |
+| `DEPLOY_SSH_KEY` | `/run/secrets/deploy_key` | chave privada montada |
+| `DEPLOY_KNOWN_HOSTS` | `/app/known_hosts` | host key pinado |
+| `DEPLOY_STATUS_FILE` | `/state/aldebaran-deploy.json` | status do último deploy |
+| `DEPLOY_LOG_FILE` | `/state/aldebaran-deploy.log` | log do último deploy |
 
 Se o Homepage for acessado por outro hostname da LAN, inclua a origem em
 `ADMIN_ALLOWED_ORIGINS` (ex.: `http://<LAN_HOSTNAME>:3000`). Em modo remoto/Tailscale a
@@ -115,6 +127,56 @@ Auditoria:
 ```sh
 curl -s -H "X-Admin-Password: $PASS" 'http://<LAN_IP>:8093/admin/audit?limit=20' | python3 -m json.tool
 ```
+
+## Deploy do Aldebaran
+
+O deploy é executado no host pelo script
+`/home/wagner/PersonalProjects/AldebaranApp/scripts/deploy-request.sh`, que:
+
+1. faz `git pull` no app;
+2. builda o APK release;
+3. publica no Update Server;
+4. grava status/log em
+   `<CONFIG_ROOT>/admin-agent/state/aldebaran-deploy.json` e `.log`.
+
+O `admin-agent` não executa o deploy; ele chama o host por SSH com uma chave
+restrita. Configure uma vez:
+
+```sh
+# chave dedicada (sem passphrase)
+ssh-keygen -t ed25519 -f ~/.ssh/aldebaran-deploy -N '' -C 'admin-agent@aldebaran'
+
+# command= obrigatório: a chave só roda o deploy-request.sh
+cat ~/.ssh/aldebaran-deploy.pub
+# adicione em ~/.ssh/authorized_keys:
+# restrict,command="/home/wagner/PersonalProjects/AldebaranApp/scripts/deploy-request.sh" ssh-ed25519 AAAA...
+
+install -m 0600 ~/.ssh/aldebaran-deploy ~/.config/admin-agent/deploy_key
+ssh-keyscan -H <LAN_IP> > <CONFIG_ROOT>/admin-agent/known_hosts
+chmod 644 <CONFIG_ROOT>/admin-agent/known_hosts
+```
+
+No `.env`:
+
+```dotenv
+ADMIN_DEPLOY_KEY_PATH=/home/wagner/.config/admin-agent/deploy_key
+```
+
+Teste a API:
+
+```sh
+curl -s -H "X-Admin-Password: $PASS" \
+  'http://<LAN_IP>:8093/admin/deploy?lines=20' | python3 -m json.tool
+
+curl -s -X POST \
+  -H "X-Admin-Password: $PASS" \
+  -H 'Content-Type: application/json' \
+  -d '{"confirm":"deploy"}' \
+  http://<LAN_IP>:8093/admin/deploy | python3 -m json.tool
+```
+
+O guia completo, incluindo o botão no Homepage e a explicação de segurança,
+está em `AldebaranApp/DEPLOY_BACKEND.md`.
 
 ## Desenvolvimento
 

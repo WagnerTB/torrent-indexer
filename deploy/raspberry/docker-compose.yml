@@ -587,9 +587,16 @@ services:
       DOCKER_URL: http://docker-socket-proxy:2375
       COMPOSE_PROJECT: media
       AUDIT_FILE: /state/admin-audit.jsonl
+      DEPLOY_SSH_TARGET: "wagner@${LAN_IP}"
+      DEPLOY_SSH_KEY: /run/secrets/deploy_key
+      DEPLOY_KNOWN_HOSTS: /app/known_hosts
+      DEPLOY_STATUS_FILE: /state/aldebaran-deploy.json
+      DEPLOY_LOG_FILE: /state/aldebaran-deploy.log
+      HOME: /tmp
     volumes:
       - ${CONFIG_ROOT}/admin-agent:/app:ro
       - ${ADMIN_PASSWORD_PATH:?set ADMIN_PASSWORD_PATH in .env}:/run/secrets/admin_password:ro
+      - ${ADMIN_DEPLOY_KEY_PATH:?set ADMIN_DEPLOY_KEY_PATH in .env}:/run/secrets/deploy_key:ro
       - ${CONFIG_ROOT}/admin-agent/state:/state
     tmpfs:
       - /tmp

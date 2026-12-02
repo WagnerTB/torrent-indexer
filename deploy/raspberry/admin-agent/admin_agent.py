@@ -3,7 +3,8 @@
 
 Decisões de escopo (2026-11-26):
 - Só containers Docker do projeto Compose (padrão `media`).
-- Ações permitidas: start, stop e restart. Nada de exec, imagens, volumes,
+- Ações permitidas: start, stop, restart e o deploy do app Aldebaran via uma
+  chave SSH restrita a um único script no host. Nada de exec, imagens, volumes,
   redes, compose ou .env.
 - Login dedicado por senha (funciona mesmo se o Jellyfin estiver fora).
 - Escuta somente na LAN (bind no IP da LAN + allowlist de origem/rede).
@@ -13,6 +14,10 @@ O acesso ao Docker é feito por um `docker-socket-proxy` interno, que só libera
 `GET /containers/json` e as ações de start/stop/restart. Este processo nunca
 monta o socket do Docker e nunca lê o compose ou o .env.
 
+O deploy do Aldebaran não roda neste container: ele chama, por SSH, uma chave
+com `restrict,command=".../deploy-request.sh"` no host. A chave só consegue
+executar esse script.
+
 Uso:
     LISTEN_PORT=8093 python3 admin_agent.py
 
@@ -21,8 +26,11 @@ Rotas:
     GET  /admin/ping
     GET  /admin/services
     GET  /admin/audit?limit=20
+    GET  /admin/deploy?lines=80
     POST /admin/services/{service}/{start|stop|restart}
          corpo JSON: {"confirm": "<service>"}
+    POST /admin/deploy
+         corpo JSON: {"confirm": "deploy"}
 """
 
 from __future__ import annotations
@@ -34,6 +42,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -43,7 +52,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MAX_BODY = 16 * 1024
 ACTIONS = ("start", "stop", "restart")
 
@@ -94,6 +103,12 @@ DOCKER_URL = os.getenv("DOCKER_URL", "http://docker-socket-proxy:2375").rstrip("
 COMPOSE_PROJECT = os.getenv("COMPOSE_PROJECT", "media").strip() or "media"
 AUDIT_FILE = os.getenv("AUDIT_FILE", "/state/admin-audit.jsonl")
 AUDIT_MAX_BYTES = int(os.getenv("AUDIT_MAX_BYTES", str(1024 * 1024)))
+
+DEPLOY_SSH_TARGET = os.getenv("DEPLOY_SSH_TARGET", "").strip()
+DEPLOY_SSH_KEY = os.getenv("DEPLOY_SSH_KEY", "/run/secrets/deploy_key")
+DEPLOY_KNOWN_HOSTS = os.getenv("DEPLOY_KNOWN_HOSTS", "/app/known_hosts")
+DEPLOY_STATUS_FILE = os.getenv("DEPLOY_STATUS_FILE", "/state/aldebaran-deploy.json")
+DEPLOY_LOG_FILE = os.getenv("DEPLOY_LOG_FILE", "/state/aldebaran-deploy.log")
 
 log = logging.getLogger("admin-agent")
 
@@ -279,6 +294,65 @@ def perform_action(service: str, action: str) -> None:
     raise AdminError(502, "docker_error", f"Docker respondeu {status}: {detail}")
 
 
+def read_deploy_status() -> dict:
+    try:
+        with open(DEPLOY_STATUS_FILE, encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return {"state": "idle", "message": "nenhum deploy executado"}
+    if not isinstance(value, dict):
+        return {"state": "idle", "message": "status inválido"}
+    state = str(value.get("state") or "idle")
+    if state not in ("idle", "starting", "running", "success", "failed"):
+        state = "unknown"
+    value["state"] = state
+    return value
+
+
+def read_deploy_log(limit: int) -> list[str]:
+    if limit <= 0:
+        return []
+    try:
+        with open(DEPLOY_LOG_FILE, encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return []
+    return [line.rstrip("\n") for line in lines[-limit:]]
+
+
+def trigger_deploy() -> dict:
+    if not DEPLOY_SSH_TARGET:
+        raise AdminError(503, "deploy_not_configured", "DEPLOY_SSH_TARGET não configurado")
+    command = [
+        "ssh",
+        "-T",
+        "-i", DEPLOY_SSH_KEY,
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={DEPLOY_KNOWN_HOSTS}",
+        "-o", "ConnectTimeout=10",
+        "-o", "LogLevel=ERROR",
+        DEPLOY_SSH_TARGET,
+    ]
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, timeout=20, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise AdminError(503, "deploy_unavailable", f"falha ao chamar o Pi: {error}") from None
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip().replace("\n", " ")[:240]
+        raise AdminError(502, "deploy_failed", f"ssh retornou {completed.returncode}: {detail}")
+    try:
+        value = json.loads(completed.stdout.strip() or "{}")
+    except json.JSONDecodeError:
+        raise AdminError(502, "deploy_invalid", "resposta inválida do deploy-request") from None
+    if not isinstance(value, dict):
+        raise AdminError(502, "deploy_invalid", "resposta inválida do deploy-request")
+    return value
+
+
 def audit(event: str, client: str, **fields) -> None:
     record = {"ts": iso_now(), "event": event, "client": client}
     record.update(fields)
@@ -442,7 +516,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "version": VERSION})
             return
 
-        if path in ("/admin/ping", "/admin/services", "/admin/audit"):
+        if path in ("/admin/ping", "/admin/services", "/admin/audit", "/admin/deploy"):
             ok, code, message = self._authorized()
             if not ok:
                 self._json(code, {"ok": False, "error": message})
@@ -466,6 +540,19 @@ class Handler(BaseHTTPRequestHandler):
                     "generated_at": iso_now(),
                 })
                 return
+            if path == "/admin/deploy":
+                query = urllib.parse.parse_qs(parsed.query)
+                try:
+                    lines = int((query.get("lines") or ["80"])[0])
+                except (TypeError, ValueError):
+                    lines = 80
+                lines = max(0, min(200, lines))
+                self._json(200, {
+                    "ok": True,
+                    "deploy": read_deploy_status(),
+                    "log_tail": read_deploy_log(lines),
+                })
+                return
             query = urllib.parse.parse_qs(parsed.query)
             try:
                 limit = int((query.get("limit") or ["20"])[0])
@@ -482,6 +569,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlsplit(self.path)
         parts = [part for part in parsed.path.split("/") if part]
+
+        if parts == ["admin", "deploy"]:
+            ok, code, message = self._authorized()
+            if not ok:
+                self._json(code, {"ok": False, "error": message})
+                return
+            payload = self._read_json()
+            if not isinstance(payload, dict) or payload.get("confirm") != "deploy":
+                self._json(400, {
+                    "ok": False,
+                    "error": 'confirmação inválida; envie {"confirm": "deploy"}',
+                })
+                return
+            client = self.client_address[0]
+            try:
+                deploy = trigger_deploy()
+            except AdminError as error:
+                audit("deploy", client, result="error", error=error.message)
+                self._json(error.status, {"ok": False, "error": error.message})
+                return
+            audit("deploy", client, result="ok", state=deploy.get("state"))
+            self._json(202, {"ok": True, "deploy": deploy})
+            return
+
         if len(parts) != 4 or parts[0] != "admin" or parts[1] != "services":
             self._json(404, {"ok": False, "error": "rota não encontrada"})
             return
