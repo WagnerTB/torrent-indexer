@@ -241,13 +241,20 @@ export function initAdmin(pane) {
     );
     deployMain.append(deployName, deployMeta, deployMessage);
     const deployActions = h('div', 'hx-admin-actions', '');
-    const deployBtn = btn('Deploy do app', 'hx-btn-primary', () => triggerDeploy());
+    const deployUpdateBtn = btn('Atualizar git', '', () => triggerDeploy('update'));
+    const deployBtn = btn('Build e lançar', 'hx-btn-primary', () => triggerDeploy('deploy'));
     const deployLogBtn = btn('Log', '', () => toggleDeployLog());
-    deployActions.append(deployBtn, deployLogBtn);
+    deployActions.append(deployUpdateBtn, deployBtn, deployLogBtn);
     deployRow.append(deployMain, deployActions);
+    const deployNotes = document.createElement('textarea');
+    deployNotes.className = 'hx-input hx-admin-deploy-notes';
+    deployNotes.rows = 3;
+    deployNotes.maxLength = 4000;
+    deployNotes.placeholder = 'O que mudou nesta versão? Uma linha por item (opcional)';
+    deployNotes.setAttribute('aria-label', 'Notas do build');
     const deployLogNode = h('pre', 'hx-admin-deploy-log', '');
     deployLogNode.hidden = true;
-    deploySection.append(deployRow, deployLogNode);
+    deploySection.append(deployRow, deployNotes, deployLogNode);
 
     const list = h('div', 'hx-admin-list', '');
     const auditTitle = h('h3', 'hx-admin-section-title', 'Ações recentes');
@@ -268,7 +275,9 @@ export function initAdmin(pane) {
       refresh,
       deployState,
       deployMessage,
+      deployUpdateBtn,
       deployBtn,
+      deployNotes,
       deployLogBtn,
       deployLog: deployLogNode,
     };
@@ -382,7 +391,8 @@ export function initAdmin(pane) {
         const labels = { start: 'Iniciar', stop: 'Parar', restart: 'Reiniciar' };
         text = `${labels[item.action] || item.action} ${item.service}`;
       } else if (item.event === 'deploy') {
-        text = item.state ? `Deploy do app (${deployLabel(item.state)})` : 'Deploy do app';
+        const label = item.action === 'update' ? 'Atualizar git' : 'Build do app';
+        text = item.state ? `${label} (${deployLabel(item.state)})` : label;
       } else {
         text = item.event || 'evento';
       }
@@ -425,20 +435,30 @@ export function initAdmin(pane) {
   function renderDeploy() {
     if (!refs || !refs.deployState) return;
     const state = (deploy && deploy.state) || 'idle';
+    const action = (deploy && deploy.action) || 'deploy';
+    const actionLabel = action === 'update' ? 'git' : 'build';
+    const message = state === 'idle' ? '' : (deploy && deploy.message);
     const version = deploy && deploy.version ? `versão ${deploy.version}` : '';
     const when = deploy && deploy.updated_at
       ? new Date(deploy.updated_at).toLocaleString()
       : '';
     refs.deployState.textContent = deployLabel(state);
     refs.deployState.className = 'hx-admin-tone--' + deployTone(state);
-    refs.deployMessage.textContent = [
-      deploy && deploy.message,
-      version,
-      when,
-    ].filter(Boolean).join(' · ') || 'git pull + build + publish';
+    const parts = [];
+    if (deploy && state !== 'idle') parts.push(actionLabel);
+    if (message) parts.push(message);
+    if (version) parts.push(version);
+    if (when) parts.push(when);
+    refs.deployMessage.textContent = parts.join(' · ') || 'pronto para atualizar ou buildar';
     const busy = state === 'starting' || state === 'running';
+    refs.deployUpdateBtn.disabled = busy || deployBusy;
     refs.deployBtn.disabled = busy || deployBusy;
-    refs.deployBtn.textContent = busy ? 'Deploy em andamento...' : 'Deploy do app';
+    refs.deployUpdateBtn.textContent = busy && action === 'update'
+      ? 'Atualizando...'
+      : 'Atualizar git';
+    refs.deployBtn.textContent = busy && action === 'deploy'
+      ? 'Build em andamento...'
+      : 'Build e lançar';
     refs.deployLogBtn.disabled = !deployLog.length;
     if (!refs.deployLog.hidden) {
       refs.deployLog.textContent = deployLog.join('\n') || 'sem log ainda';
@@ -455,22 +475,27 @@ export function initAdmin(pane) {
     }
   }
 
-  async function triggerDeploy() {
+  async function triggerDeploy(action) {
     if (deployBusy) return;
+    const isUpdate = action === 'update';
     const ok = window.confirm(
-      'Rodar git pull + build + publicar o Aldebaran agora?\n\n' +
-      'O build pode levar vários minutos.'
+      isUpdate
+        ? 'Atualizar o git local agora?\n\nIsso só faz fetch/pull; não builda nem publica.'
+        : 'Rodar git pull + build + publicar o Aldebaran agora?\n\n' +
+          'As notas do build serão usadas como changelog. O build pode levar vários minutos.'
     );
     if (!ok) return;
     deployBusy = true;
     renderDeploy();
     try {
-      await api('/admin/deploy', {
+      await api(isUpdate ? '/admin/deploy/update' : '/admin/deploy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm: 'deploy' }),
+        body: JSON.stringify(isUpdate
+          ? { confirm: 'update' }
+          : { confirm: 'deploy', notes: (refs.deployNotes.value || '').trim() }),
       });
-      toast('Deploy iniciado.');
+      toast(isUpdate ? 'Atualização do git iniciada.' : 'Build iniciado.');
       setTimeout(() => { if (unlocked) load(true); }, 1000);
     } catch (error) {
       toast('Falha: ' + accessError(error), false);

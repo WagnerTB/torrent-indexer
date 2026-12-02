@@ -70,8 +70,9 @@ Variáveis principais (já definidas no compose versionado):
 | `DEPLOY_SSH_TARGET` | `wagner@<LAN_IP>` | destino do SSH restrito |
 | `DEPLOY_SSH_KEY` | `/run/secrets/deploy_key` | chave privada montada |
 | `DEPLOY_KNOWN_HOSTS` | `/app/known_hosts` | host key pinado |
-| `DEPLOY_STATUS_FILE` | `/state/aldebaran-deploy.json` | status do último deploy |
-| `DEPLOY_LOG_FILE` | `/state/aldebaran-deploy.log` | log do último deploy |
+| `DEPLOY_STATUS_FILE` | `/state/aldebaran-deploy.json` | status da última ação |
+| `DEPLOY_LOG_FILE` | `/state/aldebaran-deploy.log` | log da última ação |
+| `DEPLOY_REQUEST_FILE` | `/state/aldebaran-deploy-request.json` | pedido (ação + notas) gravado antes do SSH |
 
 Se o Homepage for acessado por outro hostname da LAN, inclua a origem em
 `ADMIN_ALLOWED_ORIGINS` (ex.: `http://<LAN_HOSTNAME>:3000`). Em modo remoto/Tailscale a
@@ -133,14 +134,16 @@ curl -s -H "X-Admin-Password: $PASS" 'http://<LAN_IP>:8093/admin/audit?limit=20'
 O deploy é executado no host pelo script
 `/home/wagner/PersonalProjects/AldebaranApp/scripts/deploy-request.sh`, que:
 
-1. faz `git pull` no app;
-2. builda o APK release;
-3. publica no Update Server;
-4. grava status/log em
-   `<CONFIG_ROOT>/admin-agent/state/aldebaran-deploy.json` e `.log`.
+- **Atualizar git**: `git fetch` + `git pull --ff-only`, sem buildar;
+- **Build e lançar**: `git pull` + build assinado + publicação no Update
+  Server, usando as notas do build como changelog;
+- grava status/log em
+  `<CONFIG_ROOT>/admin-agent/state/aldebaran-deploy.json` e `.log`.
 
-O `admin-agent` não executa o deploy; ele chama o host por SSH com uma chave
-restrita. Configure uma vez:
+O `admin-agent` não executa o deploy; ele grava o pedido
+(`{"action": "...", "notes": "..."}`) em
+`<CONFIG_ROOT>/admin-agent/state/aldebaran-deploy-request.json` e chama o host
+por SSH com uma chave restrita. Configure uma vez:
 
 ```sh
 # chave dedicada (sem passphrase)
@@ -168,14 +171,22 @@ Teste a API:
 curl -s -H "X-Admin-Password: $PASS" \
   'http://<LAN_IP>:8093/admin/deploy?lines=20' | python3 -m json.tool
 
+# só atualiza o git local
 curl -s -X POST \
   -H "X-Admin-Password: $PASS" \
   -H 'Content-Type: application/json' \
-  -d '{"confirm":"deploy"}' \
+  -d '{"confirm":"update"}' \
+  http://<LAN_IP>:8093/admin/deploy/update | python3 -m json.tool
+
+# build + publicação, com notas customizadas (uma por linha)
+curl -s -X POST \
+  -H "X-Admin-Password: $PASS" \
+  -H 'Content-Type: application/json' \
+  -d '{"confirm":"deploy","notes":"Corrige o card de administrador\nMelhora o cache das abas"}' \
   http://<LAN_IP>:8093/admin/deploy | python3 -m json.tool
 ```
 
-O guia completo, incluindo o botão no Homepage e a explicação de segurança,
+O guia completo, incluindo os botões no Homepage e a explicação de segurança,
 está em `AldebaranApp/DEPLOY_BACKEND.md`.
 
 ## Desenvolvimento

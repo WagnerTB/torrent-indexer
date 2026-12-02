@@ -4,8 +4,8 @@
 Decisões de escopo (2026-11-26):
 - Só containers Docker do projeto Compose (padrão `media`).
 - Ações permitidas: start, stop, restart e o deploy do app Aldebaran via uma
-  chave SSH restrita a um único script no host. Nada de exec, imagens, volumes,
-  redes, compose ou .env.
+  chave SSH restrita a um único script no host (git update, build e publicação).
+  Nada de exec, imagens, volumes, redes, compose ou .env.
 - Login dedicado por senha (funciona mesmo se o Jellyfin estiver fora).
 - Escuta somente na LAN (bind no IP da LAN + allowlist de origem/rede).
 - Todas as ações são registradas em auditoria.
@@ -30,7 +30,9 @@ Rotas:
     POST /admin/services/{service}/{start|stop|restart}
          corpo JSON: {"confirm": "<service>"}
     POST /admin/deploy
-         corpo JSON: {"confirm": "deploy"}
+         corpo JSON: {"confirm": "deploy", "notes": "uma linha por item"}
+    POST /admin/deploy/update
+         corpo JSON: {"confirm": "update"}
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MAX_BODY = 16 * 1024
 ACTIONS = ("start", "stop", "restart")
 
@@ -109,6 +111,7 @@ DEPLOY_SSH_KEY = os.getenv("DEPLOY_SSH_KEY", "/run/secrets/deploy_key")
 DEPLOY_KNOWN_HOSTS = os.getenv("DEPLOY_KNOWN_HOSTS", "/app/known_hosts")
 DEPLOY_STATUS_FILE = os.getenv("DEPLOY_STATUS_FILE", "/state/aldebaran-deploy.json")
 DEPLOY_LOG_FILE = os.getenv("DEPLOY_LOG_FILE", "/state/aldebaran-deploy.log")
+DEPLOY_REQUEST_FILE = os.getenv("DEPLOY_REQUEST_FILE", "/state/aldebaran-deploy-request.json")
 
 log = logging.getLogger("admin-agent")
 
@@ -320,9 +323,27 @@ def read_deploy_log(limit: int) -> list[str]:
     return [line.rstrip("\n") for line in lines[-limit:]]
 
 
-def trigger_deploy() -> dict:
+def write_deploy_request(action: str, notes: str) -> None:
+    payload = {
+        "action": action,
+        "notes": notes[:4000],
+        "requested_at": iso_now(),
+    }
+    temporary = DEPLOY_REQUEST_FILE + ".tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        os.replace(temporary, DEPLOY_REQUEST_FILE)
+    except OSError as error:
+        raise AdminError(503, "deploy_request_failed", f"falha ao gravar pedido: {error}") from None
+
+
+def trigger_deploy(action: str = "deploy", notes: str = "") -> dict:
+    if action not in ("deploy", "update"):
+        raise AdminError(400, "invalid_action", f"ação inválida: {action}")
     if not DEPLOY_SSH_TARGET:
         raise AdminError(503, "deploy_not_configured", "DEPLOY_SSH_TARGET não configurado")
+    write_deploy_request(action, notes)
     command = [
         "ssh",
         "-T",
@@ -497,6 +518,34 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
             return {}
 
+    def _handle_deploy(self, action: str, confirm: str) -> None:
+        ok, code, message = self._authorized()
+        if not ok:
+            self._json(code, {"ok": False, "error": message})
+            return
+        payload = self._read_json()
+        if not isinstance(payload, dict) or payload.get("confirm") != confirm:
+            self._json(400, {
+                "ok": False,
+                "error": f'confirmação inválida; envie {{"confirm": "{confirm}"}}',
+            })
+            return
+        notes = ""
+        if action == "deploy":
+            raw_notes = payload.get("notes", "")
+            if isinstance(raw_notes, list):
+                raw_notes = "\n".join(str(item) for item in raw_notes)
+            notes = str(raw_notes or "").strip()[:4000]
+        client = self.client_address[0]
+        try:
+            deploy = trigger_deploy(action, notes)
+        except AdminError as error:
+            audit("deploy", client, result="error", action=action, error=error.message)
+            self._json(error.status, {"ok": False, "error": error.message})
+            return
+        audit("deploy", client, result="ok", action=action, state=deploy.get("state"))
+        self._json(202, {"ok": True, "deploy": deploy})
+
     def do_OPTIONS(self):
         if not self._network_ok():
             self._json(403, {"ok": False, "error": "rede não permitida"})
@@ -570,27 +619,12 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         parts = [part for part in parsed.path.split("/") if part]
 
+        if parts == ["admin", "deploy", "update"]:
+            self._handle_deploy("update", "update")
+            return
+
         if parts == ["admin", "deploy"]:
-            ok, code, message = self._authorized()
-            if not ok:
-                self._json(code, {"ok": False, "error": message})
-                return
-            payload = self._read_json()
-            if not isinstance(payload, dict) or payload.get("confirm") != "deploy":
-                self._json(400, {
-                    "ok": False,
-                    "error": 'confirmação inválida; envie {"confirm": "deploy"}',
-                })
-                return
-            client = self.client_address[0]
-            try:
-                deploy = trigger_deploy()
-            except AdminError as error:
-                audit("deploy", client, result="error", error=error.message)
-                self._json(error.status, {"ok": False, "error": error.message})
-                return
-            audit("deploy", client, result="ok", state=deploy.get("state"))
-            self._json(202, {"ok": True, "deploy": deploy})
+            self._handle_deploy("deploy", "deploy")
             return
 
         if len(parts) != 4 or parts[0] != "admin" or parts[1] != "services":

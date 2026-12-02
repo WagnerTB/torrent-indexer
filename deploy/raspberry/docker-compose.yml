@@ -592,6 +592,7 @@ services:
       DEPLOY_KNOWN_HOSTS: /app/known_hosts
       DEPLOY_STATUS_FILE: /state/aldebaran-deploy.json
       DEPLOY_LOG_FILE: /state/aldebaran-deploy.log
+      DEPLOY_REQUEST_FILE: /state/aldebaran-deploy-request.json
       HOME: /tmp
     volumes:
       - ${CONFIG_ROOT}/admin-agent:/app:ro

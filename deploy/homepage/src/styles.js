@@ -463,6 +463,7 @@ details[open]>.hx-season-head::before{content:'▾'}
 .hx-admin-error{margin:0;padding:10px 12px;border:1px solid #7f1d1d;border-radius:10px;background:#2a1111;color:#fecaca;font:12px system-ui;white-space:pre-wrap}
 .hx-admin-list{display:flex;flex-direction:column;gap:8px}
 .hx-admin-deploy{display:flex;flex-direction:column;gap:8px}
+.hx-admin-deploy-notes{flex:0 0 auto!important;width:100%;min-height:74px;resize:vertical;font:12px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 .hx-admin-deploy-log{margin:0;padding:12px;border:1px solid #26262b;border-radius:10px;background:#0b0b0d;color:#c9ccd1;font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 .hx-admin-deploy-log[hidden]{display:none!important}
 .hx-admin-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;border:1px solid #26262b;border-radius:11px;background:#17171a}

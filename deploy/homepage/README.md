@@ -31,8 +31,9 @@ em `http://<LAN_IP>:8093` usando a senha dedicada guardada em
   imagem e portas.
 - Permite **Iniciar**, **Parar** e **Reiniciar**, com confirmação; serviços
   críticos exigem digitar o nome.
-- Permite **Deploy do app** (git pull + build + publish no host), com status e
-  log do último deploy.
+- Permite **Atualizar git** (fetch/pull, sem build) e **Build e lançar**
+  (git pull + build + publish no host), com status, log e um campo de notas do
+  build que vira o changelog do manifesto.
 - Mostra as últimas ações e falhas de autenticação.
 - **Não** lê `docker-compose.yml`, `.env` nem arquivos de configuração.
 
