@@ -135,6 +135,16 @@ def _csv_env(name: str, default: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _as_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    if value is None:
+        return default
+    return bool(value)
+
+
 def _networks() -> list[ipaddress._BaseNetwork]:
     result = []
     for value in _csv_env(
@@ -323,10 +333,12 @@ def read_deploy_log(limit: int) -> list[str]:
     return [line.rstrip("\n") for line in lines[-limit:]]
 
 
-def write_deploy_request(action: str, notes: str) -> None:
+def write_deploy_request(action: str, notes: str, bump: bool, push: bool) -> None:
     payload = {
         "action": action,
         "notes": notes[:4000],
+        "bump": bump,
+        "push": push,
         "requested_at": iso_now(),
     }
     temporary = DEPLOY_REQUEST_FILE + ".tmp"
@@ -338,12 +350,14 @@ def write_deploy_request(action: str, notes: str) -> None:
         raise AdminError(503, "deploy_request_failed", f"falha ao gravar pedido: {error}") from None
 
 
-def trigger_deploy(action: str = "deploy", notes: str = "") -> dict:
+def trigger_deploy(
+    action: str = "deploy", notes: str = "", bump: bool = False, push: bool = False
+) -> dict:
     if action not in ("deploy", "update"):
         raise AdminError(400, "invalid_action", f"ação inválida: {action}")
     if not DEPLOY_SSH_TARGET:
         raise AdminError(503, "deploy_not_configured", "DEPLOY_SSH_TARGET não configurado")
-    write_deploy_request(action, notes)
+    write_deploy_request(action, notes, bump, push)
     command = [
         "ssh",
         "-T",
@@ -531,14 +545,18 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         notes = ""
+        bump = False
+        push = False
         if action == "deploy":
             raw_notes = payload.get("notes", "")
             if isinstance(raw_notes, list):
                 raw_notes = "\n".join(str(item) for item in raw_notes)
             notes = str(raw_notes or "").strip()[:4000]
+            bump = _as_bool(payload.get("bump", True), True)
+            push = _as_bool(payload.get("push", True), True)
         client = self.client_address[0]
         try:
-            deploy = trigger_deploy(action, notes)
+            deploy = trigger_deploy(action, notes, bump, push)
         except AdminError as error:
             audit("deploy", client, result="error", action=action, error=error.message)
             self._json(error.status, {"ok": False, "error": error.message})

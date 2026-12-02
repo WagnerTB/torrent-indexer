@@ -141,9 +141,12 @@ O deploy é executado no host pelo script
   `<CONFIG_ROOT>/admin-agent/state/aldebaran-deploy.json` e `.log`.
 
 O `admin-agent` não executa o deploy; ele grava o pedido
-(`{"action": "...", "notes": "..."}`) em
+(`{"action": "...", "notes": "...", "bump": true, "push": true}`) em
 `<CONFIG_ROOT>/admin-agent/state/aldebaran-deploy-request.json` e chama o host
-por SSH com uma chave restrita. Configure uma vez:
+por SSH com uma chave restrita. Com `bump`, se a versão atual já estiver
+publicada, o host incrementa o patch e o `versionCode`, commita
+`release: X.Y.Z` e publica; `push` envia esse commit ao origin. Configure uma
+vez:
 
 ```sh
 # chave dedicada (sem passphrase)
@@ -178,11 +181,11 @@ curl -s -X POST \
   -d '{"confirm":"update"}' \
   http://<LAN_IP>:8093/admin/deploy/update | python3 -m json.tool
 
-# build + publicação, com notas customizadas (uma por linha)
+# build + publicação, com notas customizadas (uma por linha) e bump/push
 curl -s -X POST \
   -H "X-Admin-Password: $PASS" \
   -H 'Content-Type: application/json' \
-  -d '{"confirm":"deploy","notes":"Corrige o card de administrador\nMelhora o cache das abas"}' \
+  -d '{"confirm":"deploy","notes":"Corrige o card de administrador\nMelhora o cache das abas","bump":true,"push":true}' \
   http://<LAN_IP>:8093/admin/deploy | python3 -m json.tool
 ```
 

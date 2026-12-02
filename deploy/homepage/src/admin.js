@@ -246,6 +246,24 @@ export function initAdmin(pane) {
     const deployLogBtn = btn('Log', '', () => toggleDeployLog());
     deployActions.append(deployUpdateBtn, deployBtn, deployLogBtn);
     deployRow.append(deployMain, deployActions);
+
+    const deployOptions = h('div', 'hx-admin-deploy-options', '');
+    const deployBumpLabel = document.createElement('label');
+    const deployBump = document.createElement('input');
+    deployBump.type = 'checkbox';
+    deployBump.checked = true;
+    deployBumpLabel.append(deployBump, document.createTextNode(
+      ' Criar versão nova (patch) se a atual já estiver publicada'
+    ));
+    const deployPushLabel = document.createElement('label');
+    const deployPush = document.createElement('input');
+    deployPush.type = 'checkbox';
+    deployPush.checked = true;
+    deployPushLabel.append(deployPush, document.createTextNode(
+      ' Enviar commit da versão para o GitHub'
+    ));
+    deployOptions.append(deployBumpLabel, deployPushLabel);
+
     const deployNotes = document.createElement('textarea');
     deployNotes.className = 'hx-input hx-admin-deploy-notes';
     deployNotes.rows = 3;
@@ -254,7 +272,7 @@ export function initAdmin(pane) {
     deployNotes.setAttribute('aria-label', 'Notas do build');
     const deployLogNode = h('pre', 'hx-admin-deploy-log', '');
     deployLogNode.hidden = true;
-    deploySection.append(deployRow, deployNotes, deployLogNode);
+    deploySection.append(deployRow, deployOptions, deployNotes, deployLogNode);
 
     const list = h('div', 'hx-admin-list', '');
     const auditTitle = h('h3', 'hx-admin-section-title', 'Ações recentes');
@@ -277,6 +295,8 @@ export function initAdmin(pane) {
       deployMessage,
       deployUpdateBtn,
       deployBtn,
+      deployBump,
+      deployPush,
       deployNotes,
       deployLogBtn,
       deployLog: deployLogNode,
@@ -482,7 +502,9 @@ export function initAdmin(pane) {
       isUpdate
         ? 'Atualizar o git local agora?\n\nIsso só faz fetch/pull; não builda nem publica.'
         : 'Rodar git pull + build + publicar o Aldebaran agora?\n\n' +
-          'As notas do build serão usadas como changelog. O build pode levar vários minutos.'
+          'As notas do build serão usadas como changelog. ' +
+          'Se a versão atual já estiver publicada, ela será incrementada. ' +
+          'O build pode levar vários minutos.'
     );
     if (!ok) return;
     deployBusy = true;
@@ -493,7 +515,12 @@ export function initAdmin(pane) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(isUpdate
           ? { confirm: 'update' }
-          : { confirm: 'deploy', notes: (refs.deployNotes.value || '').trim() }),
+          : {
+              confirm: 'deploy',
+              notes: (refs.deployNotes.value || '').trim(),
+              bump: refs.deployBump.checked,
+              push: refs.deployPush.checked,
+            }),
       });
       toast(isUpdate ? 'Atualização do git iniciada.' : 'Build iniciado.');
       setTimeout(() => { if (unlocked) load(true); }, 1000);
