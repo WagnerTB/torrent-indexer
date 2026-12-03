@@ -318,6 +318,17 @@ def read_deploy_status() -> dict:
     state = str(value.get("state") or "idle")
     if state not in ("idle", "starting", "running", "success", "failed"):
         state = "unknown"
+    if state in ("starting", "running"):
+        try:
+            updated = float(value.get("updated_epoch") or 0)
+        except (TypeError, ValueError):
+            updated = 0
+        if updated and time.time() - updated > 180:
+            state = "failed"
+            value["message"] = (
+                "execução interrompida (sem heartbeat); provavelmente o Pi reiniciou"
+            )
+            value["stale"] = True
     value["state"] = state
     return value
 

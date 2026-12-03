@@ -134,19 +134,20 @@ curl -s -H "X-Admin-Password: $PASS" 'http://<LAN_IP>:8093/admin/audit?limit=20'
 O deploy é executado no host pelo script
 `/home/wagner/PersonalProjects/AldebaranApp/scripts/deploy-request.sh`, que:
 
-- **Atualizar git**: `git fetch` + `git pull --ff-only`, sem buildar;
-- **Build e lançar**: `git pull` + build assinado + publicação no Update
-  Server, usando as notas do build como changelog;
+- **Atualizar git**: fetch/pull/ff/rebase, sem buildar;
+- **Build no GitHub e lançar**: bump/commit/tag no Pi, build assinado no
+  GitHub Actions, download do APK e publicação no Update Server usando as notas
+  do build como changelog;
 - grava status/log em
   `<CONFIG_ROOT>/admin-agent/state/aldebaran-deploy.json` e `.log`.
 
 O `admin-agent` não executa o deploy; ele grava o pedido
-(`{"action": "...", "notes": "...", "bump": true, "push": true}`) em
+(`{"action": "...", "notes": "...", "bump": true}`) em
 `<CONFIG_ROOT>/admin-agent/state/aldebaran-deploy-request.json` e chama o host
 por SSH com uma chave restrita. Com `bump`, se a versão atual já estiver
 publicada, o host incrementa o patch e o `versionCode`, commita
-`release: X.Y.Z` e publica; `push` envia esse commit ao origin. Configure uma
-vez:
+`release: X.Y.Z`, faz push da branch/tag e o GitHub Actions builda o APK; o Pi
+baixa e publica. O host precisa do `gh` autenticado. Configure uma vez:
 
 ```sh
 # chave dedicada (sem passphrase)

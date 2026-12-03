@@ -31,11 +31,11 @@ em `http://<LAN_IP>:8093` usando a senha dedicada guardada em
   imagem e portas.
 - Permite **Iniciar**, **Parar** e **Reiniciar**, com confirmação; serviços
   críticos exigem digitar o nome.
-- Permite **Atualizar git** (fetch/pull, sem build) e **Build e lançar**
-  (git pull + build + publish no host), com status, log e um campo de notas do
+- Permite **Atualizar git** (fetch/pull, sem build) e **Build no GitHub e
+  lançar**: o Pi faz bump/commit/tag, o GitHub Actions builda o APK e o Pi
+  baixa e publica no Update Server. Tem status, log e um campo de notas do
   build que vira o changelog do manifesto. Se a versão atual já estiver
-  publicada, o build incrementa o patch e o `versionCode` automaticamente; um
-  checkbox opcional envia o commit da versão para o GitHub.
+  publicada, o build incrementa o patch e o `versionCode` automaticamente.
 - Mostra as últimas ações e falhas de autenticação.
 - **Não** lê `docker-compose.yml`, `.env` nem arquivos de configuração.
 
