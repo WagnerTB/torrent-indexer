@@ -89,7 +89,7 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPConnection, HTTPSConnection
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from vps_controller import (
     VpsController,
@@ -123,6 +123,14 @@ DISCOVER_GENRES = {
     "mystery": (9648, 9648),
 }
 
+# Categorias de descoberta: filtros extras aplicados aos endpoints gerais
+# (/discover/movies e /discover/tv). Gênero 18 (drama) e 16 (animação) são
+# válidos tanto para filme quanto para série no TMDB.
+DISCOVER_CATEGORIES = {
+    "dorama": {"genre": 18, "language": "ko|zh"},  # sem ja: anime contaminava dorama
+    "anime": {"genre": 16, "keywords": ANIME_KEYWORD_ID},
+}
+
 
 class ApiError(Exception):
     def __init__(self, status: int, code: str, message: str = "", retry_after: float | None = None):
@@ -151,6 +159,21 @@ def to_int(value):
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def normalizar_origem(result):
+    """Junta `originCountry` em texto quando o Seerr manda lista.
+
+    O Seerr devolve `originCountry` como lista (ex.: ["KR"]) em séries e não
+    manda o campo em filmes. O app espera texto, então qualquer resposta com
+    itens do Seerr passa por aqui antes de sair: busca e descoberta.
+    """
+    if not isinstance(result, dict):
+        return result
+    origem = result.get("originCountry")
+    if isinstance(origem, list):
+        result["originCountry"] = ",".join(str(c) for c in origem if c)
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -2328,10 +2351,17 @@ def make_handler(services: Services, public: bool):
                 "GET",
                 f"/api/v1/search?query={quote(term)}&page={page}&language={quote(language)}",
             )
-            self._send(200, self._seerr_result(status, text, data))
+            data = self._seerr_result(status, text, data)
+            # Mesma normalização da descoberta: séries vêm com originCountry
+            # em lista e o app espera texto.
+            if isinstance(data, dict):
+                for result in data.get("results") or []:
+                    normalizar_origem(result)
+            self._send(200, data)
 
         def _discover(self) -> None:
-            """Recomendações; padrão: famosas, 1+ ano, nota >= 7 e >= 1000 votos."""
+            """Recomendações; padrão: famosas, 1+ ano, nota >= 6.5 e >= 300 votos;
+            categorias dorama/anime usam os endpoints gerais com filtros extras."""
             identity = self._identity()
             cookie = self._seerr_cookie(identity)
             query = self._query()
@@ -2352,12 +2382,17 @@ def make_handler(services: Services, public: bool):
             if media_type not in ("movie", "tv"):
                 media_type = "all"
             genre = (query.get("genre") or [""])[0].strip().lower()
+            category = (query.get("category") or [""])[0].strip().lower()
+            if category not in DISCOVER_CATEGORIES:
+                category = ""
             year_min = _int("year_min")
             year_max = _int("year_max")
-            min_rating = _float("min_rating", 7.0)
-            min_votes = _int("min_votes") or 1000
+            min_rating = max(_float("min_rating", 6.5), 0.0)
+            min_votes_raw = _int("min_votes")
+            # 0 explícito = "sem piso" (diferente de ausente, que usa o default).
+            min_votes = 300 if min_votes_raw is None else max(min_votes_raw, 0)
             sort = (query.get("sort") or ["popular"])[0].lower()
-            page = max(_int("page") or 1, 1)
+            page = min(max(_int("page") or 1, 1), 500)
             enrich = (query.get("enrich") or ["1"])[0].lower() not in (
                 "0", "false", "no"
             )
@@ -2370,7 +2405,7 @@ def make_handler(services: Services, public: bool):
             date_lte = f"{year_max}-12-31" if year_max else default_lte
 
             cache_key = (
-                f"{media_type}|{genre}|{year_min}|{year_max}|"
+                f"{media_type}|{genre}|{category}|{year_min}|{year_max}|"
                 f"{min_rating}|{min_votes}|{sort}|{page}|{1 if enrich else 0}"
             )
             now = time.time()
@@ -2389,36 +2424,46 @@ def make_handler(services: Services, public: bool):
                 kinds.append(("tv", "/api/v1/discover/tv", "firstAir", genre_tv))
 
             itens = []
+            # Aproximação: total_pages é o máximo entre os kinds consultados.
             total_pages = 1
+            cat = DISCOVER_CATEGORIES.get(category)
             for kind, endpoint, prefix, genre_id in kinds:
-                if genre and genre_id is None:
+                if cat is None and genre and genre_id is None:
                     continue
-                if genre:
-                    base_endpoint = (
-                        "/api/v1/discover/movies/genre/"
-                        if kind == "movie"
-                        else "/api/v1/discover/tv/genre/"
-                    )
-                    path = f"{base_endpoint}{genre_id}?page={page}&language=pt-BR"
-                else:
-                    params = [
-                        f"sortBy={sort_by}",
-                        f"voteAverageGte={min_rating}",
-                        f"voteCountGte={min_votes}",
-                        f"page={page}",
-                    ]
-                    if date_gte:
-                        params.append(f"{prefix}DateGte={date_gte}")
-                    if date_lte:
-                        params.append(f"{prefix}DateLte={date_lte}")
-                    path = f"{endpoint}?{'&'.join(params)}"
+                # Um caminho só: o endpoint geral, que aceita gênero/nota/votos/data.
+                # Gênero junto da categoria combina com vírgula (E no TMDB); sem
+                # categoria, o gênero vai sozinho e ganha os pisos e o pager honesto.
+                genre_param = None
+                if cat is not None:
+                    genre_param = str(cat["genre"])
+                    if genre and genre_id is not None:
+                        genre_param = f"{cat['genre']},{genre_id}"
+                elif genre and genre_id is not None:
+                    genre_param = str(genre_id)
+                params = [("sortBy", sort_by), ("page", page)]
+                if genre_param:
+                    params.append(("genre", genre_param))
+                if min_rating:
+                    params.append(("voteAverageGte", min_rating))
+                if min_votes:
+                    params.append(("voteCountGte", min_votes))
+                if date_gte:
+                    params.append((f"{prefix}DateGte", date_gte))
+                if date_lte:
+                    params.append((f"{prefix}DateLte", date_lte))
+                if cat is not None:
+                    if cat.get("language"):
+                        params.append(("language", cat["language"]))
+                    if cat.get("keywords"):
+                        params.append(("keywords", cat["keywords"]))
+                path = f"{endpoint}?{urlencode(params)}"
                 status, text, data = services.seerr.call(cookie, "GET", path)
                 if status != 200 or not isinstance(data, dict):
                     continue
                 total_pages = max(total_pages, int(data.get("totalPages") or 1))
                 results = data.get("results") or []
                 if genre:
-                    # O endpoint por gênero não aceita nota/votos/data; filtra aqui.
+                    # Rede de segurança: os pisos já foram ao Seerr; re-filtrar não dói.
                     filtrados = []
                     for result in results:
                         if not isinstance(result, dict):
@@ -2456,8 +2501,22 @@ def make_handler(services: Services, public: bool):
                         "releaseDate": result.get("releaseDate"),
                         "firstAirDate": result.get("firstAirDate"),
                         "voteAverage": result.get("voteAverage"),
+                        "originalLanguage": result.get("originalLanguage"),
+                        "originCountry": normalizar_origem(result).get("originCountry"),
                         "mediaInfo": result.get("mediaInfo"),
                     })
+
+            # Dedupe por (mediaType, id): evita repetidos quando os kinds se
+            # sobrepõem ou o Seerr devolve o mesmo título em páginas vizinhas.
+            vistos = set()
+            unicos = []
+            for item in itens:
+                chave = (item["mediaType"], item["id"])
+                if chave in vistos:
+                    continue
+                vistos.add(chave)
+                unicos.append(item)
+            itens = unicos
 
             filmes = [item for item in itens if item["mediaType"] == "movie"]
             series = [item for item in itens if item["mediaType"] == "tv"]

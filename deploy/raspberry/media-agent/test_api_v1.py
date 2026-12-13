@@ -19,6 +19,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -87,6 +88,44 @@ class FakeJellyfin(_Base):
         return self._send(200, user)
 
 
+def _fake_discover_results(path, kind):
+    # Responde o discover conforme a query e registra o path recebido.
+    # keywords => anime; language => dorama; sem filtro => padrao.
+    FakeSeerr.discover_paths.append(path)
+    qs = parse_qs(urlparse(path).query)
+    if qs.get("keywords"):
+        if kind == "movie":
+            return [{"id": 8002, "title": "Anime Filme", "posterPath": "/am.jpg",
+                     "releaseDate": "2016-04-01", "voteAverage": 8.0,
+                     "originalLanguage": "ja", "originCountry": "JP",
+                     "mediaInfo": None}]
+        return [{"id": 8001, "name": "Anime Serie", "posterPath": "/as.jpg",
+                 "firstAirDate": "2016-04-01", "voteAverage": 8.6,
+                 "originalLanguage": "ja", "originCountry": ["JP"],
+                 "mediaInfo": None}]
+    if qs.get("language"):
+        if kind == "movie":
+            return [{"id": 9002, "title": "Dorama Filme", "posterPath": "/dm.jpg",
+                     "releaseDate": "2015-01-01", "voteAverage": 7.5,
+                     "originalLanguage": "ko", "originCountry": "KR",
+                     "mediaInfo": None}]
+        return [{"id": 9001, "name": "Dorama Serie", "posterPath": "/ds.jpg",
+                 "firstAirDate": "2015-01-01", "voteAverage": 8.2,
+                 "originalLanguage": "ko", "originCountry": ["KR"],
+                 "mediaInfo": None}]
+    if kind == "movie":
+        return [{"id": 603, "title": "Matrix", "posterPath": "/m.jpg",
+                 "backdropPath": "/mb.jpg", "overview": "...",
+                 "releaseDate": "1999-03-31", "voteAverage": 8.7,
+                 "originalLanguage": "en", "originCountry": "US",
+                 "mediaInfo": None}]
+    return [{"id": 1399, "name": "Serie", "posterPath": "/s.jpg",
+             "backdropPath": "/sb.jpg", "firstAirDate": "2011-04-17",
+             "voteAverage": 8.4, "originalLanguage": "en",
+             "originCountry": ["US"], "mediaInfo": None}]
+
+
+
 class FakeSeerr(_Base):
     requests_status = 200
     last_cookie = None
@@ -95,6 +134,7 @@ class FakeSeerr(_Base):
     last_request_body = None
     request_status = 201
     request_payload = None
+    discover_paths = []
 
     TV_PAYLOADS = {
         37680: {
@@ -185,6 +225,12 @@ class FakeSeerr(_Base):
                 return self._send(401, {"message": "não autenticado"})
             return self._send(200, {"page": 1, "totalPages": 1, "results": [
                 {"id": 603, "mediaType": "movie", "title": "Matrix", "mediaInfo": None},
+                # Série com originCountry em lista, como o Seerr real responde.
+                {
+                    "id": 94605, "mediaType": "tv", "name": "Round 6",
+                    "originCountry": ["KR"], "originalLanguage": "ko",
+                    "mediaInfo": None,
+                },
             ]})
         if self.path.startswith("/api/v1/request"):
             FakeSeerr.last_cookie = self.headers.get("Cookie")
@@ -230,20 +276,12 @@ class FakeSeerr(_Base):
             FakeSeerr.last_cookie = self.headers.get("Cookie")
             if FakeSeerr.last_cookie != f"connect.sid={SEERR_COOKIE}":
                 return self._send(401, {"message": "não autenticado"})
-            return self._send(200, {"results": [
-                {"id": 603, "title": "Matrix", "posterPath": "/m.jpg",
-                 "backdropPath": "/mb.jpg", "overview": "...",
-                 "releaseDate": "1999-03-31", "voteAverage": 8.7, "mediaInfo": None},
-            ]})
+            return self._send(200, {"results": _fake_discover_results(self.path, "movie")})
         if self.path.startswith("/api/v1/discover/tv"):
             FakeSeerr.last_cookie = self.headers.get("Cookie")
             if FakeSeerr.last_cookie != f"connect.sid={SEERR_COOKIE}":
                 return self._send(401, {"message": "não autenticado"})
-            return self._send(200, {"results": [
-                {"id": 1399, "name": "Serie", "posterPath": "/s.jpg",
-                 "backdropPath": "/sb.jpg", "firstAirDate": "2011-04-17",
-                 "voteAverage": 8.4, "mediaInfo": None},
-            ]})
+            return self._send(200, {"results": _fake_discover_results(self.path, "tv")})
         return self._send(404, {"message": "not found"})
 
 
@@ -576,6 +614,7 @@ class BffTest(unittest.TestCase):
     def setUp(self):
         FakeSeerr.requests_status = 200
         FakeSeerr.last_cookie = None
+        FakeSeerr.discover_paths = []
         FakeSeerr.include_tv_request = False
         FakeSeerr.last_request_body = None
         FakeSeerr.request_status = 201
@@ -801,6 +840,19 @@ class BffTest(unittest.TestCase):
         self.assertEqual(data["results"][0]["title"], "Matrix")
         self.assertEqual(FakeSeerr.last_cookie, f"connect.sid={SEERR_COOKIE}")
 
+    def test_search_serie_origin_country_lista_vira_texto(self):
+        """Série do Seerr vem com originCountry em lista; o app espera texto."""
+        token, _ = self.login()
+        self.link(token)
+        status, data = http(
+            "GET", f"{self.public_url}/api/v1/search?q=round", token=token
+        )
+        self.assertEqual(status, 200, data)
+        serie = [r for r in data["results"] if r.get("mediaType") == "tv"][0]
+        self.assertEqual(serie["originCountry"], "KR")
+        filme = [r for r in data["results"] if r.get("mediaType") == "movie"][0]
+        self.assertIsNone(filme.get("originCountry"))
+
     def test_discover(self):
         token, _ = self.login()
         self.link(token)
@@ -810,6 +862,117 @@ class BffTest(unittest.TestCase):
         self.assertEqual(data["items"][0]["mediaType"], "movie")
         self.assertEqual(data["items"][0]["title"], "Matrix")
         self.assertEqual(data["items"][1]["mediaType"], "tv")
+
+    def test_discover_categoria_dorama_usa_endpoint_geral(self):
+        token, _ = self.login()
+        self.link(token)
+        status, data = http(
+            "GET", f"{self.public_url}/api/v1/discover?category=dorama&enrich=0",
+            token=token,
+        )
+        self.assertEqual(status, 200, data)
+        chamadas = " ".join(FakeSeerr.discover_paths)
+        self.assertIn("language=ko%7Czh", chamadas)
+        self.assertNotIn("ko%7Czh%7Cja", chamadas)
+        self.assertIn("genre=18", chamadas)
+        self.assertFalse(any("/genre/" in p for p in FakeSeerr.discover_paths))
+
+    def test_discover_piso_padrao_300_65(self):
+        token, _ = self.login()
+        self.link(token)
+        # page distinta evita o cache de 10 min do discover e garante uma
+        # chamada real ao Seerr, para inspecionar a query enviada.
+        status, data = http(
+            "GET", f"{self.public_url}/api/v1/discover?enrich=0&page=2",
+            token=token,
+        )
+        self.assertEqual(status, 200, data)
+        chamadas = " ".join(FakeSeerr.discover_paths)
+        self.assertIn("voteCountGte=300", chamadas)
+        self.assertIn("voteAverageGte=6.5", chamadas)
+
+    def test_discover_piso_explicito_vence_padrao(self):
+        token, _ = self.login()
+        self.link(token)
+        status, data = http(
+            "GET",
+            f"{self.public_url}/api/v1/discover?min_votes=50&min_rating=5.0&enrich=0",
+            token=token,
+        )
+        self.assertEqual(status, 200, data)
+        chamadas = " ".join(FakeSeerr.discover_paths)
+        self.assertIn("voteCountGte=50", chamadas)
+        self.assertIn("voteAverageGte=5.0", chamadas)
+        self.assertNotIn("voteCountGte=300", chamadas)
+        self.assertNotIn("voteAverageGte=6.5", chamadas)
+
+    def test_discover_categoria_muda_entrada_cache(self):
+        token, _ = self.login()
+        self.link(token)
+        s1, d1 = http(
+            "GET", f"{self.public_url}/api/v1/discover?category=dorama&enrich=0",
+            token=token,
+        )
+        s2, d2 = http(
+            "GET", f"{self.public_url}/api/v1/discover?category=anime&enrich=0",
+            token=token,
+        )
+        self.assertEqual(s1, 200, d1)
+        self.assertEqual(s2, 200, d2)
+        self.assertNotEqual(d1["items"], d2["items"])
+
+    def test_discover_payload_traz_idioma_original(self):
+        token, _ = self.login()
+        self.link(token)
+        status, data = http(
+            "GET", f"{self.public_url}/api/v1/discover?enrich=0", token=token
+        )
+        self.assertEqual(status, 200, data)
+        filme = next(i for i in data["items"] if i["mediaType"] == "movie")
+        serie = next(i for i in data["items"] if i["mediaType"] == "tv")
+        self.assertEqual(filme["originalLanguage"], "en")
+        self.assertEqual(filme["originCountry"], "US")
+        self.assertEqual(serie["originalLanguage"], "en")
+        self.assertEqual(serie["originCountry"], "US")
+        self.assertIsInstance(serie["originCountry"], str)
+
+    def test_discover_categoria_invalida_nao_da_500(self):
+        token, _ = self.login()
+        self.link(token)
+        status, data = http(
+            "GET", f"{self.public_url}/api/v1/discover?category=xyz&enrich=0",
+            token=token,
+        )
+        self.assertEqual(status, 200, data)
+        titulos = sorted(i["title"] for i in data["items"])
+        self.assertEqual(titulos, ["Matrix", "Serie"])
+
+
+    def test_discover_genero_usa_caminho_geral_com_pisos(self):
+        token, _ = self.login()
+        self.link(token)
+        status, data = http(
+            "GET", f"{self.public_url}/api/v1/discover?genre=comedy&enrich=0",
+            token=token,
+        )
+        self.assertEqual(status, 200, data)
+        chamadas = " ".join(FakeSeerr.discover_paths)
+        self.assertIn("genre=35", chamadas)
+        self.assertIn("voteCountGte=300", chamadas)
+        self.assertIn("voteAverageGte=6.5", chamadas)
+        self.assertFalse(any("/genre/" in p for p in FakeSeerr.discover_paths))
+
+    def test_discover_categoria_mais_genero_combina_com_virgula(self):
+        token, _ = self.login()
+        self.link(token)
+        status, data = http(
+            "GET",
+            f"{self.public_url}/api/v1/discover?category=dorama&genre=comedy&enrich=0",
+            token=token,
+        )
+        self.assertEqual(status, 200, data)
+        chamadas = " ".join(FakeSeerr.discover_paths)
+        self.assertIn("genre=18%2C35", chamadas)
 
     def test_search_sem_termo(self):
         token, _ = self.login()
