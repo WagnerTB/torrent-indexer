@@ -10,6 +10,8 @@ configuração dos serviços.
   uptime, imagem e portas.
 - Ações permitidas: `start`, `stop`, `restart` e o **deploy do app Aldebaran**
   (via SSH restrito a um único script no host).
+- **Ferramentas da Casa**: leitura/escrita da política de quem pode usar as ferramentas de PC/Qwen no app (GET/PUT /admin/tools-policy).
+- **Wake-on-LAN do PC**: disparo imediato (POST /admin/wake) e agenda (/admin/wake/schedules) chamada no gaming-agent pela LAN.
 - Serviços protegidos: `admin-agent`, `docker-socket-proxy` e `autoheal`.
 - Sem `exec`, imagens, volumes, redes, compose ou `.env`.
 - Acesso somente pela LAN, com senha dedicada e auditoria.
@@ -73,6 +75,12 @@ Variáveis principais (já definidas no compose versionado):
 | `DEPLOY_STATUS_FILE` | `/state/aldebaran-deploy.json` | status da última ação |
 | `DEPLOY_LOG_FILE` | `/state/aldebaran-deploy.log` | log da última ação |
 | `DEPLOY_REQUEST_FILE` | `/state/aldebaran-deploy-request.json` | pedido (ação + notas) gravado antes do SSH |
+| `GAMING_URL` | `http://<LAN_IP>:8100` | gaming-agent usado no WOL |
+| `WAKE_SCHEDULE_FILE` | `/state/wake-schedules.json` | agenda de wake persistida |
+| `WAKE_SCHEDULER_ENABLED` | `1` | liga/desliga o agendador de wake |
+| `WAKE_SCHEDULER_TICK_SECONDS` | `20` | intervalo do tick do agendador |
+| `WAKE_SCHEDULER_MAX` | `32` | máximo de agendas salvas |
+| `TOOLS_POLICY_FILE` | `/tools-policy/tools_policy.json` | política das Ferramentas da Casa (montada de `<CONFIG_ROOT>/tools-policy`) |
 
 Se o Homepage for acessado por outro hostname da LAN, inclua a origem em
 `ADMIN_ALLOWED_ORIGINS` (ex.: `http://<LAN_HOSTNAME>:3000`). Em modo remoto/Tailscale a
@@ -192,6 +200,48 @@ curl -s -X POST \
 
 O guia completo, incluindo os botões no Homepage e a explicação de segurança,
 está em `AldebaranApp/DEPLOY_BACKEND.md`.
+
+## Ferramentas da Casa (política de acesso)
+
+As "Ferramentas da Casa" do app (desligar o PC, cancelar, iniciar/parar o
+Qwen) são liberadas por conta: **admin sempre pode**; os demais só se o Id do
+usuário Jellyfin estiver na lista `allowed` da política. O arquivo é
+`<CONFIG_ROOT>/tools-policy/tools_policy.json` (montado em
+`/tools-policy/tools_policy.json` no media-bff e no admin-agent), no formato:
+
+```json
+{"allowed": ["<Jellyfin user Id>", "..."]}
+```
+
+O BFF lê o arquivo a cada request (mudar a lista não exige restart). O
+admin-agent expõe a mesma política para a aba Admin do Homepage:
+
+| Rota | Uso |
+|---|---|
+| `GET /admin/tools-policy` | lista atual `{"allowed": [...]}` |
+| `PUT /admin/tools-policy` | grava `{"allowed": [...]}`; ids validados com `[A-Za-z0-9._@-]{1,128}` |
+
+A lista de usuários candidatos (Id + nome + `isAdmin`) vem do media-agent
+(`GET /tools/users`, proxy de `GET /Users` do Jellyfin), chamada direto pela
+aba Admin.
+
+## Agendamento de wake (PC da casa)
+
+| Rota | Uso |
+|---|---|
+| `GET /admin/wake/schedules` | agendas salvas |
+| `GET /admin/wake/status` | último wake (manual ou agenda) e resultado |
+| `POST /admin/wake` | WOL imediato (`{"confirm": "wake"}`) via `GAMING_URL` |
+| `POST /admin/wake/schedules` | cria `{"label", "time": "07:30", "days": [0-6], "enabled"}` (0=Segunda) |
+| `POST /admin/wake/schedules/{id}` | edita (campos opcionais) |
+| `POST /admin/wake/schedules/{id}/run` | dispara uma agenda manualmente |
+| `DELETE /admin/wake/schedules/{id}` | remove |
+
+As agendas ficam em `WAKE_SCHEDULE_FILE` (montado em
+`<CONFIG_ROOT>/admin-agent/state`). Com `WAKE_SCHEDULER_ENABLED=1`, um tick
+a cada `WAKE_SCHEDULER_TICK_SECONDS` verifica as agendas habilitadas e chama
+o `POST /wake` do gaming-agent, que já tem MAC/IP do PC. Toda ação entra na
+auditoria.
 
 ## Desenvolvimento
 

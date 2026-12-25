@@ -609,6 +609,13 @@ Bazarr em `http://<LAN_IP>:6767`, config
   do Docker fica somente no proxy.
 - Auditoria em `<CONFIG_ROOT>/admin-agent/state/admin-audit.jsonl`; 5 falhas
   de senha por minuto bloqueiam o IP por 1 minuto.
+- **Ferramentas da Casa** (2026-12): `GET/PUT /admin/tools-policy` gerencia a
+  política de quem pode usar as ferramentas de PC/Qwen no app (lista de Ids
+  Jellyfin em `<CONFIG_ROOT>/tools-policy/tools_policy.json`; usuários via
+  `GET /tools/users` do media-agent).
+- **Wake agendado do PC** (2026-12): `POST /admin/wake` e
+  `/admin/wake/schedules` (agenda horário + dias) chamam o `POST /wake` do
+  gaming-agent; tick a cada `WAKE_SCHEDULER_TICK_SECONDS`.
 - Código e instruções: `deploy/raspberry/admin-agent/`.
 
 ## 10. Gaming agent (PC da casa)
@@ -716,6 +723,25 @@ Bazarr em `http://<LAN_IP>:6767`, config
 - O XML devolve `downloadUrl` do Prowlarr com a API key; por isso o gateway
   fica interno (sem porta publicada). A única exposição é o Radarr/Prowlarr na
   rede Docker.
+
+### 10.3 Ferramentas da Casa (PhoneBox no PC)
+
+- Ações do app (card **Ferramentas da Casa**): `desligar`, `cancelar`,
+  `iniciar-qwen`, `parar-qwen`. O BFF repassa para o agent PhoneBox no PC:
+  `POST https://<PC>:8766/api/aldebaran/{acao}` com `Authorization: Bearer
+  <token>` (HTTPS com certificado auto-assinado).
+- O BFF fixa o fingerprint SHA-256 do cert do agent
+  (`PHONEBOX_CERT_FINGERPRINT`); se o certificado apresentado não bater, a
+  ação falha com `phonebox_cert_mismatch`. Token e fingerprint ficam no
+  `.env` do stack (`PHONEBOX_URL`, `PHONEBOX_WEBHOOK_TOKEN`,
+  `PHONEBOX_CERT_FINGERPRINT`) e nunca vão para log nem para resposta.
+- Permissão: `GET /api/v1/pc/tools/access` informa se o usuário pode ver as
+  ferramentas; `POST /api/v1/pc/tools/{acao}` exige a mesma permissão. Admin
+  sempre pode; os demais só se o Id do usuário Jellyfin estiver em
+  `<CONFIG_ROOT>/tools-policy/tools_policy.json` (`{"allowed": [...]}`),
+  lido a cada request (trocar a lista não exige restart). A lista é gerida na
+  aba Admin do Homepage (`GET/PUT /admin/tools-policy` no admin-agent).
+- "Ligar o PC" no app continua sendo WOL via gaming-agent (`/pc/wake`).
 
 ## 11. Jellyfin
 

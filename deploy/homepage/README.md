@@ -16,7 +16,8 @@ Raspberry Pi é um **artefato de build**; não edite o `custom.js` do Pi à mão
 - `src/orders/episodes.js` — modal de episódios.
 - `src/orders/add-series.js` — busca e inclusão de séries.
 - `src/status.js` — card “Status Raspberry” (CPU, RAM, temperatura, voltagem, uptime e armazenamento).
-- `src/admin.js` — aba Admin (login dedicado, containers Docker e auditoria).
+- `src/admin.js` — aba Admin (login dedicado, containers Docker, auditoria,
+  deploy do app, wake agendado do PC e permissões das Ferramentas da Casa).
 - `src/nav.js` — navegação por abas.
 - `src/wake.js` — Wake-on-LAN.
 - `src/main.js` — entrada e `init()`.
@@ -37,6 +38,12 @@ em `http://<LAN_IP>:8093` usando a senha dedicada guardada em
   build que vira o changelog do manifesto. Se a versão atual já estiver
   publicada, o build incrementa o patch e o `versionCode` automaticamente.
 - Mostra as últimas ações e falhas de autenticação.
+- **Wake do PC**: dispara o Wake-on-LAN na hora ou cadastra/edita/remove
+  agendas (horário + dias da semana) com status do último disparo.
+- **Ferramentas da Casa**: escolhe quais usuários do Jellyfin podem usar as
+  ferramentas de PC/Qwen no app (admin sempre pode); a lista de usuários vem
+  de `GET /tools/users` do media-agent e a política é gravada via
+  `PUT /admin/tools-policy`.
 - **Não** lê `docker-compose.yml`, `.env` nem arquivos de configuração.
 
 O agente e o proxy restrito do Docker estão em
