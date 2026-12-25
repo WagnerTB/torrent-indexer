@@ -1460,6 +1460,7 @@ def make_handler(services: Services, public: bool):
     arr_cache: dict[str, tuple[float, tuple[dict, dict]]] = {}
     arr_cache_lock = threading.Lock()
     arr_ttl = 15.0
+    arr_stale_ttl = 10.0
 
     # Recomendações do discover (famosas e não tão recentes), cache 10 min.
     discover_cache: dict[str, tuple[float, dict]] = {}
@@ -1793,8 +1794,14 @@ def make_handler(services: Services, public: bool):
                 if cached and cached[0] > now:
                     return cached[1]
             try:
-                data = services.media_agent.get("/arr/pending?status=1", timeout=8)
-            except ApiError:
+                data = services.media_agent.get("/arr/pending?status=1", timeout=15)
+            except ApiError as exc:
+                log.warning("arr/pending falhou: %s", exc)
+                with arr_cache_lock:
+                    cached = arr_cache.get("data")
+                    if cached:
+                        arr_cache["data"] = (time.time() + arr_stale_ttl, cached[1])
+                        return cached[1]
                 return {}, {}
             movies, series = {}, {}
             for item in data.get("items") or []:
