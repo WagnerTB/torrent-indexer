@@ -49,10 +49,12 @@ export function initWakeCard() {
   function updateButton() {
     if (!box || !btnEl) return;
     const show = alive ? 'none' : '';
-    const disabled = busy || !reachable;
-    const label = busy ? 'Ligando...' : (reachable ? 'Ligar PC' : 'Agente offline');
+    const disabled = busy;
+    const label = busy ? 'Ligando...' : 'Ligar PC';
     const opacity = disabled ? '0.55' : '1';
-      const titleText = reachable ? (REMOTE ? 'Use a senha definida no servidor' : 'Enviar Wake-on-LAN') : 'gaming-agent sem resposta';
+    const titleText = reachable
+      ? (REMOTE ? 'Use a senha definida no servidor' : 'Enviar Wake-on-LAN')
+      : 'Status do agente indisponível; o pacote WOL ainda pode ser enviado';
     if (box.style.display !== show) box.style.display = show;
     if (btnEl.disabled !== disabled) btnEl.disabled = disabled;
     if (btnEl.style.opacity !== opacity) btnEl.style.opacity = opacity;
@@ -74,7 +76,7 @@ export function initWakeCard() {
   }
 
   async function doWake() {
-    if (busy || !reachable) return;
+    if (busy) return;
     let password = '';
     if (REMOTE) {
         password = sessionStorage.getItem('gaming_password') || window.prompt('Senha para ligar o PC:');
