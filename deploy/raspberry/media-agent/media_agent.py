@@ -64,6 +64,7 @@ SONARR_ANIME_DUBBED_PROFILE = int(os.getenv("SONARR_ANIME_DUBBED_PROFILE", "10")
 SEERR_URL = os.getenv("SEERR_URL", "http://127.0.0.1:5055").rstrip("/")
 SEERR_CONFIG = os.getenv("SEERR_CONFIG", "/seerr/settings.json")
 SEERR_TIMEOUT = int(os.getenv("SEERR_TIMEOUT_SECONDS", "15"))
+JELLYFIN_URL = os.getenv("JELLYFIN_URL", "http://127.0.0.1:8096").rstrip("/")
 
 STATE_DIR = os.getenv("STATE_DIR", "/state")
 STATE_DB = os.path.join(STATE_DIR, "requests.db")
@@ -239,6 +240,57 @@ def seerr_request(path, method="GET", payload=None):
     with urllib.request.urlopen(request, timeout=SEERR_TIMEOUT) as response:
         raw = response.read().decode()
         return json.loads(raw) if raw else None
+
+
+def _jellyfin_api_key():
+    try:
+        with open(SEERR_CONFIG, encoding="utf-8") as handle:
+            data = json.load(handle)
+        key = ((data or {}).get("jellyfin") or {}).get("apiKey")
+    except Exception:
+        key = None
+    key = str(key or "").strip()
+    if not key:
+        raise RuntimeError("chave do Jellyfin não configurada")
+    return key
+
+
+def jellyfin_users():
+    key = _jellyfin_api_key()
+    headers = {
+        "Authorization": (
+            'MediaBrowser Client="media-agent", Device="server", '
+            'DeviceId="media-agent", Version="1.0", Token="' + key + '"'
+        ),
+        "Accept": "application/json",
+    }
+    request = urllib.request.Request(JELLYFIN_URL + "/Users", headers=headers)
+    with urllib.request.urlopen(request, timeout=SEERR_TIMEOUT) as response:
+        data = json.loads(response.read().decode())
+    if isinstance(data, dict):
+        items = data.get("Items")
+        if items is None:
+            items = data.get("items")
+    else:
+        items = data
+    users = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        user_id = item.get("Id") or item.get("id") or ""
+        if not user_id:
+            continue
+        name = item.get("Name") or item.get("name") or ""
+        policy = item.get("Policy")
+        if not isinstance(policy, dict):
+            policy = item.get("policy") if isinstance(item.get("policy"), dict) else {}
+        is_admin = policy.get("IsAdministrator")
+        if is_admin is None:
+            is_admin = policy.get("isAdministrator")
+        if is_admin is None:
+            is_admin = item.get("isAdministrator")
+        users.append({"id": user_id, "name": name or user_id, "isAdmin": bool(is_admin)})
+    return users
 
 
 REQUEST_STATUS_LABELS = {
@@ -4561,6 +4613,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, active_imports())
         elif self.path.startswith("/migration/status"):
             self._json(200, migration_status())
+        elif self.path.startswith("/tools/users"):
+            try:
+                self._json(200, {"ok": True, "users": jellyfin_users()})
+            except Exception as exc:
+                log.warning("jellyfin users falhou: %s", type(exc).__name__)
+                self._json(502, {
+                    "ok": False,
+                    "error": "não foi possível listar as contas do Jellyfin",
+                    "users": [],
+                })
         elif self.path.startswith("/bazarr"):
             self._bazarr()
         else:

@@ -1,7 +1,8 @@
-import { ADMIN, h, btn, toast } from './shared.js';
+import { ADMIN, MEDIA, h, btn, toast } from './shared.js';
 
 const KEY = 'admin_password';
 const REFRESH_MS = 15000;
+const WAKE_DAYS = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
 
 function clear(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
@@ -49,6 +50,31 @@ function formatTime(value) {
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
 }
 
+function wakeDaysLabel(days) {
+  return (Array.isArray(days) ? days : [])
+    .map((day) => WAKE_DAYS[Number(day)] || '')
+    .filter(Boolean)
+    .join(', ');
+}
+
+function wakeDaysText(days) {
+  const list = Array.isArray(days) ? days.map(Number).sort((a, b) => a - b) : [];
+  if (list.length === 7) return 'todos os dias';
+  if (list.join(',') === '0,1,2,3,4') return 'dias úteis';
+  if (list.join(',') === '5,6') return 'fim de semana';
+  return wakeDaysLabel(list) || 'nenhum dia';
+}
+
+function wakeLastText(schedule) {
+  if (!schedule || !schedule.last_run_at) return 'nunca executada';
+  const origin = schedule.last_source === 'manual' ? 'manual' : 'agenda';
+  const when = formatTime(schedule.last_run_at);
+  if (schedule.last_result === 'error') {
+    return `falhou ${origin} em ${when}${schedule.last_error ? ' · ' + schedule.last_error : ''}`;
+  }
+  return `executou ${origin} em ${when}`;
+}
+
 function accessError(error) {
   const message = String((error && error.message) || error || 'erro');
   if (/fetch|network|load failed/i.test(message)) {
@@ -71,6 +97,18 @@ export function initAdmin(pane) {
   let updatedAt = '';
   let lastError = '';
   let refs = null;
+  let wakeSchedules = [];
+  let wakeStatus = null;
+  let wakeStatusError = '';
+  let wakeEditing = '';
+  let wakeBusy = '';
+  let wakeDraftDays = new Set([0, 1, 2, 3, 4]);
+  let toolsUsers = [];
+  let toolsAllowed = [];
+  let toolsLoaded = false;
+  let toolsLoading = false;
+  let toolsSaving = false;
+  let toolsError = '';
 
   async function request(path, options = {}, password = null) {
     const pass = password === null ? (sessionStorage.getItem(KEY) || '') : password;
@@ -267,10 +305,116 @@ export function initAdmin(pane) {
     deployLogNode.hidden = true;
     deploySection.append(deployRow, deployOptions, deployNotes, deployLogNode);
 
+    const wakeSection = h('div', 'hx-admin-deploy', '');
+    const wakeRow = h('div', 'hx-admin-row', '');
+    const wakeMain = h('div', 'hx-admin-main', '');
+    const wakeName = h('div', 'hx-admin-name', 'Ligar PC automaticamente');
+    const wakeStatusEl = h('span', 'hx-admin-tone--neutral', 'verificando PC...');
+    const wakeMeta = h('div', 'hx-admin-meta', '');
+    wakeMeta.append(
+      h('span', '', 'agenda semanal via Wake-on-LAN'),
+      h('span', 'hx-admin-sep', '·'),
+      wakeStatusEl
+    );
+    const wakeHint = h(
+      'div',
+      'hx-admin-meta hx-admin-meta--muted',
+      'Horários no fuso do Pi · o PC é acordado pelo gaming-agent.'
+    );
+    wakeMain.append(wakeName, wakeMeta, wakeHint);
+    const wakeActions = h('div', 'hx-admin-actions', '');
+    const wakeNowBtn = btn('Ligar agora', '', () => wakeNow());
+    const wakeNewBtn = btn('Nova agenda', 'hx-btn-primary', () => openWakeForm('new'));
+    wakeActions.append(wakeNowBtn, wakeNewBtn);
+    wakeRow.append(wakeMain, wakeActions);
+
+    const wakeForm = h('div', 'hx-wake-form', '');
+    wakeForm.hidden = true;
+
+    const wakeLabelField = h('label', 'hx-wake-field', '');
+    wakeLabelField.appendChild(h('span', '', 'Nome'));
+    const wakeLabel = document.createElement('input');
+    wakeLabel.type = 'text';
+    wakeLabel.className = 'hx-input';
+    wakeLabel.maxLength = 80;
+    wakeLabel.placeholder = 'Ex.: Rotina da manhã';
+    wakeLabel.setAttribute('aria-label', 'Nome da agenda');
+    wakeLabelField.appendChild(wakeLabel);
+
+    const wakeTimeField = h('label', 'hx-wake-field hx-wake-field--time', '');
+    wakeTimeField.appendChild(h('span', '', 'Horário'));
+    const wakeTime = document.createElement('input');
+    wakeTime.type = 'time';
+    wakeTime.className = 'hx-input';
+    wakeTime.step = '60';
+    wakeTime.setAttribute('aria-label', 'Horário da agenda');
+    wakeTimeField.appendChild(wakeTime);
+
+    const wakeDaysField = h('div', 'hx-wake-field', '');
+    wakeDaysField.appendChild(h('span', '', 'Dias'));
+    const wakeDaysBox = h('div', 'hx-wake-days', '');
+    const wakeDayButtons = [];
+    WAKE_DAYS.forEach((label, index) => {
+      const dayBtn = h('button', 'hx-wake-day', label);
+      dayBtn.type = 'button';
+      dayBtn.dataset.day = String(index);
+      dayBtn.setAttribute('aria-pressed', wakeDraftDays.has(index) ? 'true' : 'false');
+      dayBtn.addEventListener('click', () => {
+        if (wakeDraftDays.has(index)) wakeDraftDays.delete(index);
+        else wakeDraftDays.add(index);
+        renderWakeForm();
+      });
+      wakeDayButtons.push(dayBtn);
+      wakeDaysBox.appendChild(dayBtn);
+    });
+    wakeDaysField.appendChild(wakeDaysBox);
+
+    const wakeEnabledLabel = h('label', 'hx-wake-enabled', '');
+    const wakeEnabled = document.createElement('input');
+    wakeEnabled.type = 'checkbox';
+    wakeEnabled.checked = true;
+    wakeEnabledLabel.append(wakeEnabled, document.createTextNode(' Agenda ativa'));
+
+    const wakeFormFields = h('div', 'hx-wake-fields', '');
+    wakeFormFields.append(wakeLabelField, wakeTimeField);
+    const wakeFormActions = h('div', 'hx-wake-actions', '');
+    const wakeSaveBtn = btn('Salvar agenda', 'hx-btn-primary', () => saveWakeSchedule());
+    const wakeCancelBtn = btn('Cancelar', '', () => closeWakeForm());
+    wakeFormActions.append(wakeCancelBtn, wakeSaveBtn);
+    const wakeFormError = h('div', 'hx-error', '');
+    wakeForm.append(
+      wakeFormFields,
+      wakeDaysField,
+      wakeEnabledLabel,
+      wakeFormActions,
+      wakeFormError
+    );
+
+    const wakeList = h('div', 'hx-admin-list', '');
+    wakeSection.append(wakeRow, wakeForm, wakeList);
+
+    const toolsSection = h('div', 'hx-admin-deploy', '');
+    const toolsRow = h('div', 'hx-admin-row', '');
+    const toolsMain = h('div', 'hx-admin-main', '');
+    toolsMain.append(
+      h('div', 'hx-admin-name', 'Ferramentas da Casa'),
+      h(
+        'div',
+        'hx-admin-meta hx-admin-meta--muted',
+        'Escolha quem pode usar as ferramentas de PC e Qwen (desligar, cancelar, iniciar/parar Qwen) no app.'
+      )
+    );
+    const toolsActions = h('div', 'hx-admin-actions', '');
+    const toolsSave = btn('Salvar', 'hx-btn-primary', () => saveTools());
+    toolsActions.appendChild(toolsSave);
+    toolsRow.append(toolsMain, toolsActions);
+    const toolsBody = h('div', 'hx-admin-list', '');
+    toolsSection.append(toolsRow, toolsBody);
+
     const list = h('div', 'hx-admin-list', '');
     const auditTitle = h('h3', 'hx-admin-section-title', 'Ações recentes');
     const audit = h('div', 'hx-admin-audit', '');
-    root.append(head, deploySection, summary, toolbar, error, list, auditTitle, audit);
+    root.append(head, deploySection, wakeSection, toolsSection, summary, toolbar, error, list, auditTitle, audit);
     pane.appendChild(root);
 
     refs = {
@@ -292,7 +436,22 @@ export function initAdmin(pane) {
       deployNotes,
       deployLogBtn,
       deployLog: deployLogNode,
+      wakeStatus: wakeStatusEl,
+      wakeNowBtn,
+      wakeNewBtn,
+      wakeForm,
+      wakeLabel,
+      wakeTime,
+      wakeDayButtons,
+      wakeEnabled,
+      wakeSaveBtn,
+      wakeCancelBtn,
+      wakeFormError,
+      wakeList,
+      toolsBody,
+      toolsSave,
     };
+    renderTools();
     load(false);
   }
 
@@ -405,6 +564,17 @@ export function initAdmin(pane) {
       } else if (item.event === 'deploy') {
         const label = item.action === 'update' ? 'Atualizar git' : 'Build do app';
         text = item.state ? `${label} (${deployLabel(item.state)})` : label;
+      } else if (item.event === 'wake') {
+        text = 'Ligar PC (manual)';
+      } else if (item.event === 'wake_schedule') {
+        const labels = {
+          create: 'Criar agenda',
+          update: 'Editar agenda',
+          delete: 'Excluir agenda',
+          run: item.client === 'scheduler' ? 'Agenda disparou' : 'Ligar pela agenda',
+        };
+        text = labels[item.action] || item.action || 'Agenda';
+        if (item.label) text += ` · ${item.label}`;
       } else {
         text = item.event || 'evento';
       }
@@ -423,6 +593,298 @@ export function initAdmin(pane) {
     lastError = message || '';
     refs.error.hidden = !lastError;
     refs.error.textContent = lastError;
+  }
+
+  function renderWakeForm() {
+    if (!refs || !refs.wakeForm) return;
+    const open = wakeEditing === 'new' || !!wakeEditing;
+    refs.wakeForm.hidden = !open;
+    for (const dayBtn of refs.wakeDayButtons || []) {
+      dayBtn.setAttribute(
+        'aria-pressed',
+        wakeDraftDays.has(Number(dayBtn.dataset.day)) ? 'true' : 'false'
+      );
+    }
+    const saving = wakeBusy === 'save';
+    refs.wakeSaveBtn.disabled = saving;
+    refs.wakeSaveBtn.textContent = saving ? 'Salvando...' : 'Salvar agenda';
+    refs.wakeNewBtn.disabled = saving;
+    if (!open) refs.wakeFormError.textContent = '';
+  }
+
+  function openWakeForm(id) {
+    if (!refs) return;
+    if (id === 'new') {
+      const next = new Date(Date.now() + 60 * 60 * 1000);
+      const hour = String(next.getHours()).padStart(2, '0');
+      wakeDraftDays = new Set([0, 1, 2, 3, 4]);
+      refs.wakeLabel.value = 'Ligar PC';
+      refs.wakeTime.value = `${hour}:00`;
+      refs.wakeEnabled.checked = true;
+      wakeEditing = 'new';
+    } else {
+      const schedule = wakeSchedules.find((item) => item.id === id);
+      if (!schedule) return;
+      wakeDraftDays = new Set(
+        (Array.isArray(schedule.days) ? schedule.days : []).map(Number)
+      );
+      refs.wakeLabel.value = schedule.label || 'Ligar PC';
+      refs.wakeTime.value = schedule.time || '07:00';
+      refs.wakeEnabled.checked = !!schedule.enabled;
+      wakeEditing = id;
+    }
+    refs.wakeFormError.textContent = '';
+    renderWakeForm();
+    refs.wakeLabel.focus();
+  }
+
+  function closeWakeForm() {
+    wakeEditing = '';
+    renderWakeForm();
+    renderWake();
+  }
+
+  function renderWakeStatus() {
+    if (!refs || !refs.wakeStatus) return;
+    const node = refs.wakeStatus;
+    if (wakeStatusError) {
+      node.textContent = 'admin-agent sem resposta do gaming-agent';
+      node.className = 'hx-admin-tone--warn';
+      node.title = wakeStatusError;
+      return;
+    }
+    if (wakeStatus && wakeStatus.available === false) {
+      node.textContent = 'gaming-agent indisponível';
+      node.className = 'hx-admin-tone--warn';
+      node.title = wakeStatus.error || '';
+      return;
+    }
+    const online = !!(wakeStatus && wakeStatus.online);
+    node.textContent = online ? 'PC online' : 'PC desligado';
+    node.className = 'hx-admin-tone--' + (online ? 'ok' : 'stopped');
+    node.title = wakeStatus && wakeStatus.checked_at ? 'checado em ' + formatTime(wakeStatus.checked_at) : '';
+  }
+
+  async function loadWakeStatus() {
+    if (!unlocked) return;
+    try {
+      const payload = await api('/admin/wake/status');
+      wakeStatus = payload;
+      wakeStatusError = '';
+    } catch (error) {
+      wakeStatus = null;
+      wakeStatusError = accessError(error);
+    }
+    renderWakeStatus();
+  }
+
+  function renderWake() {
+    if (!refs || !refs.wakeList) return;
+    clear(refs.wakeList);
+    if (!wakeSchedules.length) {
+      refs.wakeList.appendChild(h(
+        'div',
+        'hx-admin-empty',
+        'Nenhuma agenda ainda. Use “Nova agenda” para ligar o PC em dias e horários fixos.'
+      ));
+      return;
+    }
+    for (const schedule of wakeSchedules) {
+      const row = h('div', 'hx-admin-row', '');
+      const main = h('div', 'hx-admin-main', '');
+      const nameLine = h('div', 'hx-admin-name', '');
+      const tone = schedule.enabled
+        ? (schedule.last_result === 'error' ? 'bad' : 'ok')
+        : 'stopped';
+      const dot = h('span', 'hx-admin-dot hx-admin-tone--' + tone, '');
+      dot.setAttribute('aria-hidden', 'true');
+      nameLine.appendChild(dot);
+      nameLine.appendChild(h('span', '', schedule.label || 'Ligar PC'));
+      if (!schedule.enabled) nameLine.appendChild(h('span', 'hx-admin-badge hx-admin-badge--lock', 'pausada'));
+      const meta = h('div', 'hx-admin-meta', '');
+      meta.append(
+        h('span', '', schedule.time || '--:--'),
+        h('span', 'hx-admin-sep', '·'),
+        h('span', '', wakeDaysText(schedule.days))
+      );
+      const last = h(
+        'div',
+        'hx-admin-meta hx-admin-meta--muted ' +
+          (schedule.last_result === 'error' ? 'hx-admin-tone--bad' : ''),
+        wakeLastText(schedule)
+      );
+      main.append(nameLine, meta, last);
+
+      const actions = h('div', 'hx-admin-actions', '');
+      const busy = !!wakeBusy;
+      const runBtn = btn(
+        wakeBusy === 'run:' + schedule.id ? 'Enviando...' : 'Ligar agora',
+        '',
+        () => runWakeSchedule(schedule)
+      );
+      runBtn.disabled = busy;
+      const editBtn = btn('Editar', '', () => openWakeForm(schedule.id));
+      editBtn.disabled = busy;
+      const toggleBtn = btn(
+        schedule.enabled ? 'Pausar' : 'Ativar',
+        '',
+        () => toggleWakeSchedule(schedule)
+      );
+      toggleBtn.disabled = busy;
+      const deleteBtn = btn('Excluir', 'hx-admin-danger', () => deleteWakeSchedule(schedule));
+      deleteBtn.disabled = busy;
+      actions.append(runBtn, editBtn, toggleBtn, deleteBtn);
+      row.append(main, actions);
+      refs.wakeList.appendChild(row);
+    }
+  }
+
+  async function wakeNow() {
+    if (wakeBusy) return;
+    if (!window.confirm('Enviar Wake-on-LAN para o PC agora?')) return;
+    wakeBusy = 'now';
+    renderWakeForm();
+    renderWake();
+    try {
+      await api('/admin/wake', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: 'wake' }),
+      });
+      toast('Pacote WOL enviado. O PC deve ligar em instantes.');
+      setTimeout(loadWakeStatus, 4000);
+    } catch (error) {
+      toast('Falha ao ligar o PC: ' + accessError(error), false);
+    } finally {
+      wakeBusy = '';
+      renderWakeForm();
+      renderWake();
+    }
+  }
+
+  async function runWakeSchedule(schedule) {
+    if (wakeBusy) return;
+    if (!window.confirm(`Enviar Wake-on-LAN agora pela agenda “${schedule.label || 'Ligar PC'}”?`)) {
+      return;
+    }
+    wakeBusy = 'run:' + schedule.id;
+    renderWakeForm();
+    renderWake();
+    try {
+      await api('/admin/wake/schedules/' + encodeURIComponent(schedule.id) + '/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      toast('Pedido de WOL enviado.');
+      await load(true);
+      setTimeout(loadWakeStatus, 4000);
+    } catch (error) {
+      toast('Falha ao ligar o PC: ' + accessError(error), false);
+    } finally {
+      wakeBusy = '';
+      renderWakeForm();
+      renderWake();
+    }
+  }
+
+  async function toggleWakeSchedule(schedule) {
+    if (wakeBusy) return;
+    wakeBusy = 'toggle:' + schedule.id;
+    renderWakeForm();
+    renderWake();
+    try {
+      await api('/admin/wake/schedules/' + encodeURIComponent(schedule.id), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: schedule.label,
+          time: schedule.time,
+          days: schedule.days,
+          enabled: !schedule.enabled,
+        }),
+      });
+      toast(schedule.enabled ? 'Agenda pausada.' : 'Agenda ativada.');
+      await load(true);
+    } catch (error) {
+      toast('Falha ao alterar agenda: ' + accessError(error), false);
+    } finally {
+      wakeBusy = '';
+      renderWakeForm();
+      renderWake();
+    }
+  }
+
+  async function deleteWakeSchedule(schedule) {
+    if (wakeBusy) return;
+    if (!window.confirm(`Excluir a agenda “${schedule.label || 'Ligar PC'}”?`)) return;
+    wakeBusy = 'delete:' + schedule.id;
+    renderWakeForm();
+    renderWake();
+    try {
+      await api('/admin/wake/schedules/' + encodeURIComponent(schedule.id), {
+        method: 'DELETE',
+      });
+      toast('Agenda excluída.');
+      await load(true);
+    } catch (error) {
+      toast('Falha ao excluir agenda: ' + accessError(error), false);
+    } finally {
+      wakeBusy = '';
+      renderWakeForm();
+      renderWake();
+    }
+  }
+
+  async function saveWakeSchedule() {
+    if (!refs || wakeBusy) return;
+    const time = refs.wakeTime.value.trim();
+    const label = refs.wakeLabel.value.trim();
+    const days = Array.from(wakeDraftDays).sort((a, b) => a - b);
+    const errorNode = refs.wakeFormError;
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+      errorNode.textContent = 'Informe um horário válido (HH:MM).';
+      refs.wakeTime.focus();
+      return;
+    }
+    if (!days.length) {
+      errorNode.textContent = 'Escolha pelo menos um dia.';
+      return;
+    }
+    if (!label) {
+      errorNode.textContent = 'Dê um nome para a agenda.';
+      refs.wakeLabel.focus();
+      return;
+    }
+    const isNew = wakeEditing === 'new';
+    const path = isNew
+      ? '/admin/wake/schedules'
+      : '/admin/wake/schedules/' + encodeURIComponent(wakeEditing);
+    wakeBusy = 'save';
+    errorNode.textContent = '';
+    renderWakeForm();
+    renderWake();
+    try {
+      await api(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label,
+          time,
+          days,
+          enabled: refs.wakeEnabled.checked,
+        }),
+      });
+      toast(isNew ? 'Agenda criada.' : 'Agenda atualizada.');
+      wakeEditing = '';
+      await load(true);
+    } catch (error) {
+      errorNode.textContent = accessError(error);
+    } finally {
+      wakeBusy = '';
+      renderWakeForm();
+      renderWake();
+    }
   }
 
   function deployTone(state) {
@@ -523,12 +985,123 @@ export function initAdmin(pane) {
     }
   }
 
+  function updateToolsSave() {
+    if (!refs || !refs.toolsSave) return;
+    refs.toolsSave.disabled = !toolsLoaded || toolsLoading || toolsSaving;
+    refs.toolsSave.textContent = toolsSaving ? 'Salvando...' : 'Salvar';
+  }
+
+  function renderTools() {
+    if (!refs || !refs.toolsBody) return;
+    clear(refs.toolsBody);
+    updateToolsSave();
+    if (!toolsLoaded && (toolsLoading || !toolsError)) {
+      refs.toolsBody.appendChild(h('div', 'hx-admin-empty', 'Carregando contas do Jellyfin...'));
+      return;
+    }
+    if (toolsError) {
+      refs.toolsBody.appendChild(h('div', 'hx-admin-error', toolsError));
+      const retryRow = h('div', 'hx-admin-actions', '');
+      const retry = btn('Tentar novamente', '', () => loadTools(true));
+      retry.disabled = toolsLoading;
+      retryRow.appendChild(retry);
+      refs.toolsBody.appendChild(retryRow);
+      return;
+    }
+    if (!toolsUsers.length) {
+      refs.toolsBody.appendChild(h('div', 'hx-admin-empty', 'Nenhuma conta encontrada no Jellyfin.'));
+      return;
+    }
+    for (const user of toolsUsers) {
+      const id = String(user.id);
+      const admin = !!user.isAdmin;
+      const row = h('div', 'hx-admin-row', '');
+      const main = h('div', 'hx-admin-main', '');
+      const label = document.createElement('label');
+      label.className = 'hx-admin-name';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = admin || toolsAllowed.includes(id);
+      box.disabled = admin;
+      box.dataset.userId = id;
+      label.append(box, document.createTextNode(user.name || id));
+      main.appendChild(label);
+      if (admin) {
+        main.appendChild(h('div', 'hx-admin-meta hx-admin-meta--muted', 'admin — sempre pode'));
+      }
+      row.appendChild(main);
+      refs.toolsBody.appendChild(row);
+    }
+  }
+
+  async function loadTools(force) {
+    if (!unlocked || toolsLoading) return;
+    if (toolsLoaded && !force) return;
+    toolsLoading = true;
+    toolsError = '';
+    renderTools();
+    try {
+      let response = null;
+      let payload = null;
+      try {
+        response = await fetch(MEDIA + '/tools/users', { cache: 'no-store' });
+        try { payload = await response.json(); } catch (error) { payload = null; }
+      } catch (error) {
+        response = null;
+      }
+      if (!response || !response.ok || !payload || payload.ok === false || !Array.isArray(payload.users)) {
+        toolsUsers = [];
+        toolsLoaded = false;
+        toolsError = 'Não foi possível carregar as contas do Jellyfin.';
+        return;
+      }
+      const policy = await api('/admin/tools-policy');
+      toolsUsers = payload.users;
+      toolsAllowed = Array.isArray(policy.allowed) ? policy.allowed.map(String) : [];
+      toolsLoaded = true;
+    } catch (error) {
+      toolsUsers = [];
+      toolsLoaded = false;
+      toolsError = 'Não foi possível carregar as permissões das ferramentas: ' + accessError(error);
+    } finally {
+      toolsLoading = false;
+      renderTools();
+    }
+  }
+
+  async function saveTools() {
+    if (toolsSaving || !refs || !refs.toolsBody) return;
+    const allowed = [];
+    for (const box of refs.toolsBody.querySelectorAll('input[type="checkbox"]')) {
+      if (box.checked && !box.disabled) allowed.push(box.dataset.userId);
+    }
+    toolsSaving = true;
+    updateToolsSave();
+    try {
+      const payload = await api('/admin/tools-policy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowed }),
+      });
+      toolsAllowed = Array.isArray(payload.allowed) ? payload.allowed.map(String) : allowed;
+      toast('Permissões salvas.');
+    } catch (error) {
+      toast('Falha: ' + accessError(error), false);
+    } finally {
+      toolsSaving = false;
+      updateToolsSave();
+    }
+  }
+
   function renderData() {
     if (!refs) return;
     renderSummary();
     renderList();
     renderAudit();
     renderDeploy();
+    renderWakeForm();
+    renderWake();
+    renderWakeStatus();
     refs.updated.textContent = updatedAt
       ? 'atualizado ' + new Date(updatedAt).toLocaleTimeString()
       : 'atualizando...';
@@ -538,23 +1111,27 @@ export function initAdmin(pane) {
   async function load(force) {
     if (loading || !unlocked) return;
     loading = true;
+    if (!toolsLoaded || force) loadTools(force);
     if (force && refs && refs.refresh) {
       refs.refresh.disabled = true;
       refs.refresh.textContent = 'Atualizando...';
     }
     try {
-      const [servicesPayload, auditPayload, deployPayload] = await Promise.all([
+      const [servicesPayload, auditPayload, deployPayload, wakePayload] = await Promise.all([
         api('/admin/services'),
         api('/admin/audit?limit=8'),
         api('/admin/deploy?lines=80').catch(() => ({ deploy: null, log_tail: [] })),
+        api('/admin/wake/schedules').catch(() => null),
       ]);
       services = servicesPayload.services || [];
       auditItems = auditPayload.items || [];
       deploy = deployPayload.deploy || null;
       deployLog = deployPayload.log_tail || [];
+      if (wakePayload) wakeSchedules = wakePayload.schedules || [];
       updatedAt = servicesPayload.generated_at || new Date().toISOString();
       renderError('');
       renderData();
+      loadWakeStatus();
     } catch (error) {
       if (unlocked) renderError(accessError(error));
     } finally {

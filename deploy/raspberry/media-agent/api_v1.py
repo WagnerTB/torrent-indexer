@@ -49,6 +49,8 @@ Rotas públicas:
     GET  /api/v1/services
     GET  /api/v1/pc
     POST /api/v1/pc/wake
+    GET  /api/v1/pc/tools/access  se o usuário pode ver as Ferramentas da Casa
+    POST /api/v1/pc/tools/{acao}  desligar|cancelar|iniciar-qwen|parar-qwen
     GET  /api/v1/subs/quota
     GET  /api/v1/subs/queue
     POST /api/v1/subs/sync       {item_id, media_source_id, subtitle_index}
@@ -59,6 +61,8 @@ Rotas públicas:
 Rotas de admin (só no listener --admin):
     GET  /api/v1/admin/ping
     GET  /api/v1/admin/downloads  ?status=1
+    GET  /api/v1/admin/tools-policy
+    PUT  /api/v1/admin/tools-policy  {"allowed": ["<Jellyfin user Id>", ...]}
 
 Erros: `{"code": "...", "message": "..."}`.
 """
@@ -79,6 +83,7 @@ import re
 import secrets
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -290,6 +295,91 @@ class HttpJson:
     def json(self, method: str, path: str, body=None, headers=None, timeout=None):
         status, raw_headers, text = self.request(method, path, body, headers, timeout)
         return status, raw_headers, text, parse_json(text)
+
+
+# --------------------------------------------------------------------------
+# Cliente do PhoneBox (agent no PC, HTTPS com certificado auto-assinado)
+# --------------------------------------------------------------------------
+
+# Ações das "Ferramentas da Casa" (POST /api/aldebaran/{acao} no agent).
+PHONEBOX_ACTIONS = ("desligar", "cancelar", "iniciar-qwen", "parar-qwen")
+
+
+class PhoneBoxClient:
+    """HTTPS para o PhoneBox fixando o fingerprint SHA-256 do cert (DER).
+
+    O certificado do agent é auto-assinado, então não dá para validar por CA.
+    Em vez disso o handshake usa verify_mode=CERT_NONE só para obter o cert
+    apresentado, e a requisição SÓ é enviada se o hash do DER bater com o
+    fingerprint configurado (hex, ':' opcional, maiúsculas/minúsculas ok).
+    Token e fingerprint nunca entram em log nem em resposta.
+    """
+
+    def __init__(self, base_url: str, token: str = "", fingerprint: str = "", timeout: float = 8.0):
+        self.base_url = (base_url or "").strip()
+        self.token = (token or "").strip()
+        self.fingerprint = (fingerprint or "").strip().lower().replace(":", "")
+        self.timeout = timeout
+
+    def configured(self) -> bool:
+        return bool(self.base_url and self.token and self.fingerprint)
+
+    @staticmethod
+    def _pinned_context() -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    def request(self, method: str, path: str, body=None, timeout=None):
+        if not self.configured():
+            raise ApiError(
+                503, "phonebox_not_configured",
+                "PhoneBox não configurado no servidor.",
+            )
+        parts = urlsplit(self.base_url)
+        if parts.scheme != "https" or not parts.hostname:
+            raise ApiError(
+                503, "phonebox_not_configured",
+                "PHONEBOX_URL precisa ser uma URL https://.",
+            )
+        host = parts.hostname
+        port = parts.port or 443
+        prefix = (parts.path or "").rstrip("/")
+        wait = timeout if timeout is not None else self.timeout
+
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": f"family-bff/{VERSION}",
+            "Authorization": f"Bearer {self.token}",
+        }
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+
+        conn = HTTPSConnection(host, port, timeout=wait, context=self._pinned_context())
+        try:
+            conn.connect()
+            try:
+                der = conn.sock.getpeercert(binary_form=True) if conn.sock else None
+            except (AttributeError, ValueError):
+                der = None
+            seen = hashlib.sha256(der).hexdigest() if der else ""
+            if not seen or not hmac.compare_digest(
+                seen.encode(), self.fingerprint.encode("utf-8", "replace")
+            ):
+                log.warning("phonebox: certificado não confere com o fingerprint fixado")
+                raise ApiError(
+                    503, "phonebox_cert_mismatch",
+                    "O certificado do PhoneBox não confere com o fixado.",
+                )
+            conn.request(method, prefix + path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, raw.decode("utf-8", "replace")
+        finally:
+            conn.close()
 
 
 def probe_http(base_url: str, path: str = "/", timeout: float = 2.0) -> dict:
@@ -725,6 +815,11 @@ class Config:
     subs_sync_max_offset: int = 300
     subs_sync_max_jobs: int = 2
     subs_sync_allowed_roots: tuple = ("/media",)
+    # PhoneBox (agent no PC) para as "Ferramentas da Casa". Vazios = desligado.
+    phonebox_url: str = ""
+    phonebox_webhook_token: str = ""
+    phonebox_cert_fingerprint: str = ""
+    tools_policy_file: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -769,7 +864,49 @@ class Config:
                 for item in os.getenv("SUBS_SYNC_ROOTS", "/media").split(",")
                 if item.strip()
             ),
+            phonebox_url=os.getenv("PHONEBOX_URL", "").strip(),
+            phonebox_webhook_token=os.getenv("PHONEBOX_WEBHOOK_TOKEN", "").strip(),
+            phonebox_cert_fingerprint=os.getenv("PHONEBOX_CERT_FINGERPRINT", "").strip(),
+            tools_policy_file=os.getenv("TOOLS_POLICY_FILE", "").strip(),
         )
+
+
+# Identificador usado na política das Ferramentas da Casa: o `sub` do token,
+# que é o Id do usuário no Jellyfin (estável mesmo se o nome mudar). O arquivo
+# fica em <state_dir>/tools_policy.json como {"allowed": ["<id>", ...]}.
+_TOOLS_ID_RE = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
+
+
+def tools_policy_path(cfg: Config) -> str:
+    if cfg.tools_policy_file:
+        return cfg.tools_policy_file
+    return os.path.join(cfg.state_dir, "tools_policy.json")
+
+
+def load_tools_policy(cfg: Config) -> list:
+    """Lê a lista de permitidos; arquivo ausente ou ilegível = lista vazia."""
+    path = tools_policy_path(cfg)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return []
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("tools_policy ilegível em %s: %s", path, exc)
+        return []
+    allowed = data.get("allowed") if isinstance(data, dict) else None
+    if not isinstance(allowed, list):
+        return []
+    return [item.strip() for item in allowed if isinstance(item, str) and item.strip()]
+
+
+def save_tools_policy(cfg: Config, allowed: list) -> None:
+    os.makedirs(cfg.state_dir, exist_ok=True)
+    path = tools_policy_path(cfg)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump({"allowed": allowed}, handle, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
 
 
 class Services:
@@ -794,6 +931,12 @@ class Services:
         )
         self.vps = VpsController(cfg.vps_controller) if cfg.vps_controller else None
         self.subtitle_sync = SubtitleSyncService(cfg, self.jellyfin)
+        self.phonebox = PhoneBoxClient(
+            cfg.phonebox_url,
+            cfg.phonebox_webhook_token,
+            cfg.phonebox_cert_fingerprint,
+            timeout=cfg.timeout,
+        )
 
 
 # --------------------------------------------------------------------------
@@ -1580,6 +1723,9 @@ def make_handler(services: Services, public: bool):
         def do_POST(self):
             self._dispatch("POST")
 
+        def do_PUT(self):
+            self._dispatch("PUT")
+
         def do_DELETE(self):
             self._dispatch("DELETE")
 
@@ -1659,6 +1805,10 @@ def make_handler(services: Services, public: bool):
                 return self._pc()
             if path == "/api/v1/pc/wake" and method == "POST":
                 return self._wake()
+            if path == "/api/v1/pc/tools/access" and method == "GET":
+                return self._tools_access()
+            if path.startswith("/api/v1/pc/tools/") and method == "POST":
+                return self._tools_action(path.rsplit("/", 1)[-1])
             if path == "/api/v1/subs/quota" and method == "GET":
                 return self._subs_quota()
             if path == "/api/v1/subs/queue" and method == "GET":
@@ -1675,6 +1825,10 @@ def make_handler(services: Services, public: bool):
                 return self._admin_ping()
             if path == "/api/v1/admin/downloads" and method == "GET":
                 return self._downloads()
+            if path == "/api/v1/admin/tools-policy" and method == "GET":
+                return self._tools_policy_get()
+            if path == "/api/v1/admin/tools-policy" and method == "PUT":
+                return self._tools_policy_put()
             raise ApiError(404, "not_found", "rota inexistente")
 
         def _status(self) -> None:
@@ -2850,6 +3004,77 @@ def make_handler(services: Services, public: bool):
                 "ok": bool(data.get("ok")),
                 "sent": bool(data.get("ok")),
             })
+
+        # ---- Ferramentas da Casa (PhoneBox no PC) -----------------------
+
+        def _tools_allowed(self, identity) -> bool:
+            # Admin sempre pode; os demais só se o Id Jellyfin (`sub`) estiver
+            # na lista "allowed" de tools_policy.json.
+            if identity.get("adm"):
+                return True
+            sub = str(identity.get("sub") or "").strip()
+            return bool(sub) and sub in load_tools_policy(cfg)
+
+        def _tools_access(self) -> None:
+            identity = self._identity()
+            self._send(200, {"ok": True, "allowed": self._tools_allowed(identity)})
+
+        def _tools_action(self, acao: str) -> None:
+            identity = self._identity()
+            if not self._tools_allowed(identity):
+                raise ApiError(
+                    403, "tools_forbidden",
+                    "você não tem permissão para usar as ferramentas da casa",
+                )
+            if acao not in PHONEBOX_ACTIONS:
+                raise ApiError(400, "invalid_action", "ação desconhecida")
+            try:
+                status, _ = services.phonebox.request(
+                    "POST", f"/api/aldebaran/{acao}"
+                )
+            except ApiError:
+                # phonebox_not_configured / phonebox_cert_mismatch (503, sem segredos)
+                raise
+            except Exception as exc:
+                log.warning("phonebox %s falhou: %s", acao, type(exc).__name__)
+                raise ApiError(
+                    503, "pc_unavailable", "não foi possível falar com o PC"
+                ) from None
+            if status not in (200, 202):
+                log.warning("phonebox %s respondeu %s", acao, status)
+                raise ApiError(503, "pc_unavailable", "o PC não aceitou a ação")
+            self._send(200, {"ok": True, "action": acao})
+
+        def _tools_policy_get(self) -> None:
+            self._require_admin()
+            self._send(200, {"ok": True, "allowed": load_tools_policy(cfg)})
+
+        def _tools_policy_put(self) -> None:
+            self._require_admin()
+            body = self._body()
+            raw = body.get("allowed")
+            if not isinstance(raw, list):
+                raise ApiError(
+                    400, "invalid_policy",
+                    'envie {"allowed": ["<id do usuário>", ...]}',
+                )
+            if len(raw) > 500:
+                raise ApiError(400, "invalid_policy", "lista de permitidos grande demais")
+            allowed = []
+            seen = set()
+            for item in raw:
+                if not isinstance(item, str):
+                    raise ApiError(
+                        400, "invalid_policy", "cada item de allowed precisa ser texto"
+                    )
+                value = item.strip()
+                if not _TOOLS_ID_RE.match(value):
+                    raise ApiError(400, "invalid_policy", "identificador inválido em allowed")
+                if value not in seen:
+                    seen.add(value)
+                    allowed.append(value)
+            save_tools_policy(cfg, allowed)
+            self._send(200, {"ok": True, "allowed": allowed})
 
         def _vps_status(self) -> None:
             """Consulta o controlador. Nunca chama /wake, mesmo em erro."""

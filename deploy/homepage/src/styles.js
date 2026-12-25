@@ -469,6 +469,20 @@ details[open]>.hx-season-head::before{content:'▾'}
 .hx-admin-deploy-notes{flex:0 0 auto!important;width:100%;min-height:74px;resize:vertical;font:12px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 .hx-admin-deploy-log{margin:0;padding:12px;border:1px solid #26262b;border-radius:10px;background:#0b0b0d;color:#c9ccd1;font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 .hx-admin-deploy-log[hidden]{display:none!important}
+.hx-wake-form{display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid #2c2c30;border-radius:11px;background:#131316}
+.hx-wake-form[hidden]{display:none!important}
+.hx-wake-fields{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+.hx-wake-field{display:flex;flex-direction:column;gap:5px;color:#c9ccd1;font:11.5px system-ui;flex:1 1 220px;min-width:0}
+.hx-wake-field--time{flex:0 1 120px}
+.hx-wake-field .hx-input{width:100%}
+.hx-wake-days{display:flex;gap:6px;flex-wrap:wrap}
+.hx-wake-day{appearance:none;cursor:pointer;border:1px solid #3a3a40;background:#1e1e22;color:#c9ccd1;border-radius:8px;padding:6px 9px;font:600 11px system-ui;min-width:38px}
+.hx-wake-day:hover{background:#26262b}
+.hx-wake-day[aria-pressed="true"]{background:#14351f;border-color:#1f6b3a;color:#bbf7d0}
+.hx-wake-enabled{display:inline-flex;align-items:center;gap:6px;color:#c9ccd1;font:11.5px system-ui;cursor:pointer}
+.hx-wake-enabled input{accent-color:#1f6feb;margin:0}
+.hx-wake-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.hx-wake-actions .hx-btn{min-height:34px;padding:7px 10px}
 .hx-admin-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;border:1px solid #26262b;border-radius:11px;background:#17171a}
 .hx-admin-main{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:3px}
 .hx-admin-name{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font:650 14px system-ui;color:#fff}
@@ -524,6 +538,7 @@ details[open]>.hx-season-head::before{content:'▾'}
   .hx-admin-audit-row{grid-template-columns:1fr auto;gap:4px 10px}
   .hx-admin-audit-text{grid-column:1 / -1;white-space:normal}
   .hx-admin-audit-time{grid-column:1 / -1}
+  .hx-wake-field,.hx-wake-field--time{flex:1 1 100%}
 }
 `;
 

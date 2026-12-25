@@ -392,11 +392,16 @@ services:
       SUBS_SYNC_TIMEOUT: "900"
       SUBS_SYNC_MAX_OFFSET: "300"
       SUBS_SYNC_ROOTS: /media
+      TOOLS_POLICY_FILE: /tools-policy/tools_policy.json
+      PHONEBOX_URL: ${PHONEBOX_URL:-}
+      PHONEBOX_WEBHOOK_TOKEN: ${PHONEBOX_WEBHOOK_TOKEN:-}
+      PHONEBOX_CERT_FINGERPRINT: ${PHONEBOX_CERT_FINGERPRINT:-}
     volumes:
       - ${CONFIG_ROOT}/media-agent:/app:ro
       - ${CONFIG_ROOT}/seerr:/seerr:ro
       - ${MEDIA_ROOT}:/media:rw
       - ${DOWNLOAD_ROOT}:/media/downloads:rw
+      - ${CONFIG_ROOT}/tools-policy:/tools-policy
       - media-bff-state:/state
     command:
       - python3
@@ -593,12 +598,17 @@ services:
       DEPLOY_STATUS_FILE: /state/aldebaran-deploy.json
       DEPLOY_LOG_FILE: /state/aldebaran-deploy.log
       DEPLOY_REQUEST_FILE: /state/aldebaran-deploy-request.json
+      GAMING_URL: http://${LAN_IP}:8100
+      WAKE_SCHEDULE_FILE: /state/wake-schedules.json
+      WAKE_SCHEDULER_ENABLED: "1"
       HOME: /tmp
+      TOOLS_POLICY_FILE: /tools-policy/tools_policy.json
     volumes:
       - ${CONFIG_ROOT}/admin-agent:/app:ro
       - ${ADMIN_PASSWORD_PATH:?set ADMIN_PASSWORD_PATH in .env}:/run/secrets/admin_password:ro
       - ${ADMIN_DEPLOY_KEY_PATH:?set ADMIN_DEPLOY_KEY_PATH in .env}:/run/secrets/deploy_key:ro
       - ${CONFIG_ROOT}/admin-agent/state:/state
+      - ${CONFIG_ROOT}/tools-policy:/tools-policy
     tmpfs:
       - /tmp
     ports:

@@ -27,6 +27,16 @@ Rotas:
     GET  /admin/services
     GET  /admin/audit?limit=20
     GET  /admin/deploy?lines=80
+    GET  /admin/wake/schedules
+    GET  /admin/wake/status
+    POST /admin/wake
+         corpo JSON opcional: {"confirm": "wake"}
+    POST /admin/wake/schedules
+         corpo JSON: {"label": "...", "time": "07:30", "days": [0,1,2,3,4], "enabled": true}
+    POST /admin/wake/schedules/{id}
+         mesmo corpo, campos opcionais
+    POST /admin/wake/schedules/{id}/run
+    DELETE /admin/wake/schedules/{id}
     POST /admin/services/{service}/{start|stop|restart}
          corpo JSON: {"confirm": "<service>"}
     POST /admin/deploy
@@ -44,6 +54,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -54,7 +65,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MAX_BODY = 16 * 1024
 ACTIONS = ("start", "stop", "restart")
 
@@ -112,6 +123,7 @@ DEPLOY_KNOWN_HOSTS = os.getenv("DEPLOY_KNOWN_HOSTS", "/app/known_hosts")
 DEPLOY_STATUS_FILE = os.getenv("DEPLOY_STATUS_FILE", "/state/aldebaran-deploy.json")
 DEPLOY_LOG_FILE = os.getenv("DEPLOY_LOG_FILE", "/state/aldebaran-deploy.log")
 DEPLOY_REQUEST_FILE = os.getenv("DEPLOY_REQUEST_FILE", "/state/aldebaran-deploy-request.json")
+TOOLS_POLICY_FILE = os.getenv("TOOLS_POLICY_FILE", "/state/tools_policy.json")
 
 log = logging.getLogger("admin-agent")
 
@@ -143,6 +155,18 @@ def _as_bool(value, default: bool = False) -> bool:
     if value is None:
         return default
     return bool(value)
+
+
+# Agendamento de Wake-on-LAN. O admin-agent não fala com o Docker para isso:
+# ele chama o endpoint /wake do gaming-agent, que já tem o MAC/IP do PC.
+WAKE_SCHEDULE_FILE = os.getenv("WAKE_SCHEDULE_FILE", "/state/wake-schedules.json")
+WAKE_SCHEDULE_MAX = int(os.getenv("WAKE_SCHEDULE_MAX", "32"))
+GAMING_URL = os.getenv("GAMING_URL", "http://127.0.0.1:8100").rstrip("/")
+WAKE_SCHEDULER_ENABLED = _as_bool(os.getenv("WAKE_SCHEDULER_ENABLED", "1"), True)
+WAKE_SCHEDULER_TICK = float(os.getenv("WAKE_SCHEDULER_TICK_SECONDS", "20"))
+# Se o Pi reiniciar alguns segundos depois do horário, ainda vale acordar o PC.
+WAKE_FIRE_WINDOW = float(os.getenv("WAKE_FIRE_WINDOW_SECONDS", "180"))
+WEEKDAY_LABELS = ("Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom")
 
 
 def _networks() -> list[ipaddress._BaseNetwork]:
@@ -307,6 +331,353 @@ def perform_action(service: str, action: str) -> None:
     raise AdminError(502, "docker_error", f"Docker respondeu {status}: {detail}")
 
 
+# --------------------------------------------------------------------------
+# Agendamento de Wake-on-LAN
+# --------------------------------------------------------------------------
+
+_WAKE_LOCK = threading.RLock()
+
+
+def parse_wake_time(value) -> str:
+    """Normaliza "7:30", "07:30" e "0730" para "07:30"."""
+    raw = str(value or "").strip()
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if not match:
+        match = re.fullmatch(r"(\d{2})(\d{2})", raw)
+    if not match:
+        raise AdminError(400, "invalid_time", 'horário inválido; use "HH:MM"')
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        raise AdminError(400, "invalid_time", 'horário inválido; use "HH:MM"')
+    return f"{hour:02d}:{minute:02d}"
+
+
+def parse_wake_days(value) -> list[int]:
+    """Aceita [0..6] (0=segunda, 6=domingo) e devolve ordenado/sem repetição."""
+    if not isinstance(value, (list, tuple)):
+        raise AdminError(400, "invalid_days", "days deve ser uma lista de 0 (segunda) a 6 (domingo)")
+    days: list[int] = []
+    for item in value:
+        if isinstance(item, bool):
+            raise AdminError(400, "invalid_days", "days deve conter números de 0 a 6")
+        try:
+            number = int(item)
+        except (TypeError, ValueError):
+            raise AdminError(400, "invalid_days", "days deve conter números de 0 a 6") from None
+        if number < 0 or number > 6:
+            raise AdminError(400, "invalid_days", "days deve conter números de 0 a 6")
+        if number not in days:
+            days.append(number)
+    if not days:
+        raise AdminError(400, "invalid_days", "escolha pelo menos um dia")
+    return sorted(days)
+
+
+def normalize_wake_schedule(payload, base: dict | None = None) -> dict:
+    if not isinstance(payload, dict):
+        raise AdminError(400, "invalid_payload", "envie um objeto JSON")
+    source = dict(base or {})
+    source.update(payload)
+    label = str(source.get("label") or "Ligar PC").strip()[:80] or "Ligar PC"
+    return {
+        "label": label,
+        "time": parse_wake_time(source.get("time")),
+        "days": parse_wake_days(source.get("days")),
+        "enabled": _as_bool(source.get("enabled", True), True),
+    }
+
+
+def _read_wake_store() -> list[dict]:
+    try:
+        with open(WAKE_SCHEDULE_FILE, encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(value, dict):
+        return []
+    items = value.get("schedules")
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            fields = normalize_wake_schedule(item, item)
+        except AdminError:
+            continue
+        merged = dict(item)
+        merged.update(fields)
+        result.append(merged)
+    return result
+
+
+def _write_wake_store(items: list[dict]) -> None:
+    payload = {"version": 1, "schedules": items}
+    directory = os.path.dirname(WAKE_SCHEDULE_FILE)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary = WAKE_SCHEDULE_FILE + ".tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.replace(temporary, WAKE_SCHEDULE_FILE)
+    except OSError as error:
+        raise AdminError(503, "state_write_failed", f"falha ao gravar agendas: {error}") from None
+
+
+def list_wake_schedules() -> list[dict]:
+    with _WAKE_LOCK:
+        items = _read_wake_store()
+    items.sort(key=lambda item: (str(item.get("time") or ""), str(item.get("label") or "")))
+    return items
+
+
+def public_wake_schedule(item: dict) -> dict:
+    """Remove o marcador interno usado para não repetir o disparo."""
+    return {key: value for key, value in item.items() if key != "last_fire_epoch"}
+
+
+def create_wake_schedule(payload) -> dict:
+    fields = normalize_wake_schedule(payload)
+    with _WAKE_LOCK:
+        items = _read_wake_store()
+        if len(items) >= max(1, WAKE_SCHEDULE_MAX):
+            raise AdminError(409, "too_many_schedules", f"limite de {WAKE_SCHEDULE_MAX} agendas")
+        existing = {str(item.get("id") or "") for item in items}
+        schedule_id = "wk_" + secrets.token_hex(4)
+        while schedule_id in existing:
+            schedule_id = "wk_" + secrets.token_hex(4)
+        now = iso_now()
+        item = {
+            "id": schedule_id,
+            **fields,
+            "created_at": now,
+            "updated_at": now,
+            "last_run_at": None,
+            "last_result": None,
+            "last_error": None,
+            "last_source": None,
+            "last_fire_epoch": 0,
+        }
+        items.append(item)
+        _write_wake_store(items)
+    return item
+
+
+def update_wake_schedule(schedule_id: str, payload) -> dict:
+    with _WAKE_LOCK:
+        items = _read_wake_store()
+        for item in items:
+            if str(item.get("id") or "") != schedule_id:
+                continue
+            item.update(normalize_wake_schedule(payload, item))
+            item["updated_at"] = iso_now()
+            _write_wake_store(items)
+            return item
+    raise AdminError(404, "schedule_not_found", "agenda não encontrada")
+
+
+def delete_wake_schedule(schedule_id: str) -> None:
+    with _WAKE_LOCK:
+        items = _read_wake_store()
+        remaining = [item for item in items if str(item.get("id") or "") != schedule_id]
+        if len(remaining) == len(items):
+            raise AdminError(404, "schedule_not_found", "agenda não encontrada")
+        _write_wake_store(remaining)
+
+
+def _mark_wake_run(
+    schedule_id: str,
+    source: str,
+    result: str,
+    error: str = "",
+    fire_epoch: float | None = None,
+) -> None:
+    with _WAKE_LOCK:
+        items = _read_wake_store()
+        changed = False
+        for item in items:
+            if str(item.get("id") or "") != schedule_id:
+                continue
+            item["last_run_at"] = iso_now()
+            item["last_result"] = result
+            item["last_error"] = (error or "").strip()[:240] or None
+            item["last_source"] = source
+            if fire_epoch is not None:
+                item["last_fire_epoch"] = float(fire_epoch)
+            changed = True
+            break
+        if changed:
+            _write_wake_store(items)
+
+
+def send_wake() -> dict:
+    """Envia o pedido de WOL para o gaming-agent (porta privada, sem senha)."""
+    if not GAMING_URL:
+        raise AdminError(503, "wake_unavailable", "GAMING_URL não configurado")
+    request = urllib.request.Request(
+        GAMING_URL + "/wake",
+        method="POST",
+        data=b"{}",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=6.0) as response:
+            status = response.status
+            body = response.read(4096)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        body = error.read(4096)
+    except Exception as error:  # noqa: BLE001 - vira erro HTTP controlado
+        raise AdminError(503, "wake_unavailable", f"gaming-agent inacessível: {error}") from None
+    try:
+        data = json.loads(body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = {}
+    if status != 200 or not isinstance(data, dict) or not data.get("ok"):
+        detail = ""
+        if isinstance(data, dict):
+            detail = str(data.get("error") or "")
+        raise AdminError(
+            502, "wake_failed", f"gaming-agent respondeu {status}" + (f": {detail}" if detail else "")
+        )
+    return {"ok": True, "sent": True}
+
+
+def read_gaming_status() -> dict:
+    if not GAMING_URL:
+        raise AdminError(503, "wake_unavailable", "GAMING_URL não configurado")
+    try:
+        with urllib.request.urlopen(GAMING_URL + "/status", timeout=3.0) as response:
+            status = response.status
+            body = response.read(4096)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        body = error.read(4096)
+    except Exception as error:  # noqa: BLE001
+        raise AdminError(503, "wake_unavailable", f"gaming-agent inacessível: {error}") from None
+    try:
+        data = json.loads(body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = {}
+    if status != 200 or not isinstance(data, dict):
+        raise AdminError(502, "wake_failed", f"gaming-agent respondeu {status}")
+    return {
+        "online": bool(data.get("online")),
+        "status": str(data.get("status") or ""),
+        "checked_at": data.get("checked_at"),
+    }
+
+
+def due_wake_schedule(schedule: dict, now: datetime | None = None):
+    """Devolve o horário devido (datetime local) ou None.
+
+    A janela `WAKE_FIRE_WINDOW` evita disparar um horário muito antigo caso o
+    Pi fique fora do ar, mas cobre um restart alguns segundos depois do horário.
+    """
+    if not schedule.get("enabled"):
+        return None
+    try:
+        hour, minute = (int(part) for part in str(schedule.get("time") or "").split(":", 1))
+        days = parse_wake_days(schedule.get("days"))
+    except (ValueError, AdminError):
+        return None
+    current = now or datetime.now()
+    if current.weekday() not in days:
+        return None
+    candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    delta = (current - candidate).total_seconds()
+    if delta < 0 or delta > max(1.0, WAKE_FIRE_WINDOW):
+        return None
+    last = float(schedule.get("last_fire_epoch") or 0)
+    if candidate.timestamp() <= last:
+        return None
+    return candidate
+
+
+def run_wake_scheduler_tick(now: datetime | None = None) -> list[dict]:
+    """Dispara todas as agendas devidas. Retorna o que foi acionado."""
+    current = now or datetime.now()
+    fired = []
+    for schedule in list_wake_schedules():
+        candidate = due_wake_schedule(schedule, current)
+        if candidate is None:
+            continue
+        schedule_id = str(schedule.get("id") or "")
+        label = str(schedule.get("label") or "")
+        epoch = candidate.timestamp()
+        try:
+            send_wake()
+        except AdminError as error:
+            # Não grava `last_fire_epoch`: o próximo tick tenta de novo dentro
+            # da janela, caso o gaming-agent estivesse subindo junto com o Pi.
+            _mark_wake_run(schedule_id, "schedule", "error", error.message)
+            audit(
+                "wake_schedule",
+                "scheduler",
+                action="run",
+                schedule=schedule_id,
+                label=label,
+                result="error",
+                error=error.message,
+            )
+            log.warning("agenda %s falhou: %s", label or schedule_id, error.message)
+            continue
+        _mark_wake_run(schedule_id, "schedule", "ok", fire_epoch=epoch)
+        audit(
+            "wake_schedule",
+            "scheduler",
+            action="run",
+            schedule=schedule_id,
+            label=label,
+            result="ok",
+        )
+        fired.append({"id": schedule_id, "label": label, "time": candidate.isoformat()})
+        log.info("WOL agendado disparado: %s (%s)", label or schedule_id, schedule["time"])
+    return fired
+
+
+def run_wake_schedule_manual(schedule_id: str) -> dict:
+    with _WAKE_LOCK:
+        items = _read_wake_store()
+        found = next(
+            (item for item in items if str(item.get("id") or "") == schedule_id),
+            None,
+        )
+        if found is None:
+            raise AdminError(404, "schedule_not_found", "agenda não encontrada")
+        label = str(found.get("label") or "")
+    send_wake()
+    _mark_wake_run(schedule_id, "manual", "ok")
+    return {"ok": True, "sent": True, "id": schedule_id, "label": label}
+
+
+def wake_scheduler_loop() -> None:
+    log.info(
+        "agendador de WOL ativo (arquivo=%s, tick=%ss, janela=%ss)",
+        WAKE_SCHEDULE_FILE,
+        WAKE_SCHEDULER_TICK,
+        WAKE_FIRE_WINDOW,
+    )
+    while True:
+        try:
+            run_wake_scheduler_tick()
+        except Exception:  # noqa: BLE001 - o loop não pode morrer
+            log.exception("falha no agendador de WOL")
+        time.sleep(max(5.0, WAKE_SCHEDULER_TICK))
+
+
+def start_wake_scheduler() -> threading.Thread | None:
+    if not WAKE_SCHEDULER_ENABLED:
+        log.info("agendador de WOL desativado (WAKE_SCHEDULER_ENABLED=0)")
+        return None
+    thread = threading.Thread(target=wake_scheduler_loop, name="wake-scheduler", daemon=True)
+    thread.start()
+    return thread
+
+
+
 def read_deploy_status() -> dict:
     try:
         with open(DEPLOY_STATUS_FILE, encoding="utf-8") as handle:
@@ -439,6 +810,33 @@ def read_audit(limit: int) -> list[dict]:
     return items
 
 
+_TOOLS_ID_RE = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
+
+
+def read_tools_policy() -> list:
+    try:
+        with open(TOOLS_POLICY_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("allowed")
+    if not isinstance(raw, list):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
+def write_tools_policy(allowed: list) -> None:
+    directory = os.path.dirname(TOOLS_POLICY_FILE)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary = TOOLS_POLICY_FILE + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump({"allowed": allowed}, handle, ensure_ascii=False)
+    os.replace(temporary, TOOLS_POLICY_FILE)
+
+
 def rate_ok(client: str) -> bool:
     now = time.time()
     with _FAIL_LOCK:
@@ -487,7 +885,7 @@ class Handler(BaseHTTPRequestHandler):
         if origin and origin in ALLOWED_ORIGINS:
             return {
                 "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
                 "Access-Control-Allow-Headers": "Content-Type, X-Admin-Password",
                 "Access-Control-Max-Age": "600",
                 "Vary": "Origin",
@@ -594,7 +992,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "version": VERSION})
             return
 
-        if path in ("/admin/ping", "/admin/services", "/admin/audit", "/admin/deploy"):
+        if path in (
+            "/admin/ping",
+            "/admin/services",
+            "/admin/audit",
+            "/admin/deploy",
+            "/admin/wake/schedules",
+            "/admin/wake/status",
+            "/admin/tools-policy",
+        ):
             ok, code, message = self._authorized()
             if not ok:
                 self._json(code, {"ok": False, "error": message})
@@ -605,6 +1011,30 @@ class Handler(BaseHTTPRequestHandler):
                     "version": VERSION,
                     "client": self.client_address[0],
                 })
+                return
+            if path == "/admin/wake/schedules":
+                self._json(200, {
+                    "ok": True,
+                    "schedules": [
+                        public_wake_schedule(item) for item in list_wake_schedules()
+                    ],
+                    "weekdays": list(WEEKDAY_LABELS),
+                    "timezone": os.getenv("TZ") or datetime.now().astimezone().tzname() or "local",
+                    "generated_at": iso_now(),
+                })
+                return
+            if path == "/admin/wake/status":
+                try:
+                    status = read_gaming_status()
+                except AdminError as error:
+                    self._json(200, {
+                        "ok": True,
+                        "online": False,
+                        "available": False,
+                        "error": error.message,
+                    })
+                    return
+                self._json(200, {"ok": True, "available": True, **status})
                 return
             if path == "/admin/services":
                 try:
@@ -631,6 +1061,9 @@ class Handler(BaseHTTPRequestHandler):
                     "log_tail": read_deploy_log(lines),
                 })
                 return
+            if path == "/admin/tools-policy":
+                self._json(200, {"ok": True, "allowed": read_tools_policy()})
+                return
             query = urllib.parse.parse_qs(parsed.query)
             try:
                 limit = int((query.get("limit") or ["20"])[0])
@@ -642,11 +1075,117 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json(404, {"ok": False, "error": "rota não encontrada"})
 
+    def _handle_wake_write(self, rest: list[str]) -> None:
+        ok, code, message = self._authorized()
+        if not ok:
+            self._json(code, {"ok": False, "error": message})
+            return
+        client = self.client_address[0]
+        action = "run"
+        schedule_id = ""
+        label = ""
+        event = "wake"
+        try:
+            if rest == ["wake"]:
+                action = "manual"
+                payload = self._read_json()
+                if isinstance(payload, dict) and payload.get("confirm") not in (None, "", "wake"):
+                    self._json(400, {
+                        "ok": False,
+                        "error": 'confirmação inválida; envie {"confirm": "wake"} ou omita',
+                    })
+                    return
+                send_wake()
+                audit("wake", client, result="ok")
+                self._json(200, {"ok": True, "sent": True})
+                return
+
+            event = "wake_schedule"
+            if rest == ["wake", "schedules"]:
+                action = "create"
+                item = create_wake_schedule(self._read_json())
+                schedule_id = str(item.get("id") or "")
+                label = str(item.get("label") or "")
+                audit(
+                    "wake_schedule", client, action=action, schedule=schedule_id,
+                    label=label, result="ok",
+                )
+                self._json(201, {"ok": True, "schedule": public_wake_schedule(item)})
+                return
+
+            if len(rest) == 3 and rest[:2] == ["wake", "schedules"]:
+                action = "update"
+                schedule_id = urllib.parse.unquote(rest[2])
+                item = update_wake_schedule(schedule_id, self._read_json())
+                label = str(item.get("label") or "")
+                audit(
+                    "wake_schedule", client, action=action, schedule=schedule_id,
+                    label=label, result="ok",
+                )
+                self._json(200, {"ok": True, "schedule": public_wake_schedule(item)})
+                return
+
+            if len(rest) == 4 and rest[:2] == ["wake", "schedules"] and rest[3] == "run":
+                action = "run"
+                schedule_id = urllib.parse.unquote(rest[2])
+                item = run_wake_schedule_manual(schedule_id)
+                label = str(item.get("label") or "")
+                audit(
+                    "wake_schedule", client, action=action, schedule=schedule_id,
+                    label=label, result="ok",
+                )
+                self._json(200, item)
+                return
+
+            self._json(404, {"ok": False, "error": "rota não encontrada"})
+        except AdminError as error:
+            audit(
+                event, client, action=action, schedule=schedule_id, label=label,
+                result="error", error=error.message,
+            )
+            self._json(error.status, {"ok": False, "error": error.message})
+
+    def _handle_wake_delete(self, rest: list[str]) -> None:
+        if len(rest) != 3 or rest[:2] != ["wake", "schedules"]:
+            self._json(404, {"ok": False, "error": "rota não encontrada"})
+            return
+        ok, code, message = self._authorized()
+        if not ok:
+            self._json(code, {"ok": False, "error": message})
+            return
+        client = self.client_address[0]
+        schedule_id = urllib.parse.unquote(rest[2])
+        try:
+            delete_wake_schedule(schedule_id)
+        except AdminError as error:
+            audit(
+                "wake_schedule", client, action="delete", schedule=schedule_id,
+                result="error", error=error.message,
+            )
+            self._json(error.status, {"ok": False, "error": error.message})
+            return
+        audit("wake_schedule", client, action="delete", schedule=schedule_id, result="ok")
+        self._json(200, {"ok": True, "id": schedule_id})
+
+    def do_PUT(self):
+        self.do_POST()
+
+    def do_DELETE(self):
+        if not self._guard():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        parts = [part for part in parsed.path.split("/") if part]
+        self._handle_wake_delete(parts[1:] if parts[:1] == ["admin"] else ["__not_found__"])
+
     def do_POST(self):
         if not self._guard():
             return
         parsed = urllib.parse.urlsplit(self.path)
         parts = [part for part in parsed.path.split("/") if part]
+
+        if parts[:1] == ["admin"] and parts[1:2] == ["wake"]:
+            self._handle_wake_write(parts[1:])
+            return
 
         if parts == ["admin", "deploy", "update"]:
             self._handle_deploy("update", "update")
@@ -654,6 +1193,41 @@ class Handler(BaseHTTPRequestHandler):
 
         if parts == ["admin", "deploy"]:
             self._handle_deploy("deploy", "deploy")
+            return
+
+        if parts == ["admin", "tools-policy"]:
+            ok, code, message = self._authorized()
+            if not ok:
+                self._json(code, {"ok": False, "error": message})
+                return
+            payload = self._read_json()
+            raw = payload.get("allowed") if isinstance(payload, dict) else None
+            if not isinstance(raw, list):
+                self._json(400, {"ok": False, "error": "allowed precisa ser uma lista"})
+                return
+            if len(raw) > 500:
+                self._json(400, {"ok": False, "error": "allowed excede 500 itens"})
+                return
+            allowed = []
+            seen = set()
+            for item in raw:
+                if not isinstance(item, str):
+                    self._json(400, {"ok": False, "error": "cada item de allowed precisa ser texto"})
+                    return
+                value = item.strip()
+                if not _TOOLS_ID_RE.match(value):
+                    self._json(400, {"ok": False, "error": "identificador inválido em allowed"})
+                    return
+                if value not in seen:
+                    seen.add(value)
+                    allowed.append(value)
+            try:
+                write_tools_policy(allowed)
+            except OSError:
+                self._json(500, {"ok": False, "error": "falha ao gravar a lista"})
+                return
+            audit("tools_policy", self.client_address[0], result="ok", count=len(allowed))
+            self._json(200, {"ok": True, "allowed": allowed})
             return
 
         if len(parts) != 4 or parts[0] != "admin" or parts[1] != "services":
@@ -709,6 +1283,8 @@ def main() -> int:
     log.info("origens permitidas: %s", ALLOWED_ORIGINS)
     if not admin_password():
         log.warning("senha não configurada; rotas /admin responderão 503")
+
+    start_wake_scheduler()
 
     server = AdminServer((args.host, args.port), Handler)
     try:
