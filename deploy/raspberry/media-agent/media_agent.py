@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
@@ -19,6 +20,8 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from system_status import request_throttle_clear, status_payload, storage_payload
+
+log = logging.getLogger("media_agent")
 
 LISTEN_PORT = int(os.getenv("LISTEN_PORT", "8097"))
 LISTEN_HOST = os.getenv("LISTEN_HOST", "0.0.0.0")
@@ -2127,12 +2130,195 @@ def _pack_reset_series_profile(series, profile_id):
     return reset
 
 
+# Troca de perfil com substituicao: o Radarr/Sonarr nao substitui um arquivo
+# existente so porque o perfil mudou (so faz upgrade por qualidade). Entao o
+# arquivo atual vai para quarentena fora das pastas escaneadas, o *arr e
+# avisado (rescan) de que o item ficou sem arquivo e a busca roda com o perfil
+# novo. Ao voltar para um perfil cuja versao esta na quarentena e a biblioteca
+# esta vazia, o arquivo e restaurado no path original.
+MEDIA_QUARANTINE_ROOT = os.getenv("MEDIA_QUARANTINE_ROOT", "/media/.quarantine")
+
+
+def _quarantine_dir(kind, item_id):
+    return os.path.join(MEDIA_QUARANTINE_ROOT, str(kind), str(item_id))
+
+
+def _quarantine_index(kind, item_id):
+    """Le `<dir>/index.json`: {nome_armazenado: {orig_path, tag, moved_at}}."""
+    path = os.path.join(_quarantine_dir(kind, item_id), "index.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _quarantine_write_index(kind, item_id, index):
+    directory = _quarantine_dir(kind, item_id)
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "index.json"), "w", encoding="utf-8") as handle:
+        json.dump(index, handle, ensure_ascii=False, indent=2)
+
+
+def _quarantine_store(kind, item_id, path, tag):
+    """Move `path` para a quarentena como `<tag>__<basename>` e indexa.
+    Devolve o destino ou "" se o arquivo de origem nao existe."""
+    if not path or not os.path.isfile(path):
+        log.warning("quarentena: arquivo ausente %s", path)
+        return ""
+    tag = str(tag or "unknown")
+    directory = _quarantine_dir(kind, item_id)
+    os.makedirs(directory, exist_ok=True)
+    safe_tag = tag.replace("/", "_").replace("\\", "_")
+    basename = os.path.basename(path)
+    name = f"{safe_tag}__{basename}"
+    dest = os.path.join(directory, name)
+    counter = 1
+    while os.path.exists(dest):
+        name = f"{safe_tag}__{counter}__{basename}"
+        dest = os.path.join(directory, name)
+        counter += 1
+    shutil.move(path, dest)
+    index = _quarantine_index(kind, item_id)
+    index[name] = {"orig_path": path, "tag": tag, "moved_at": time.time()}
+    _quarantine_write_index(kind, item_id, index)
+    return dest
+
+
+def _quarantine_restore(kind, item_id, tag):
+    """Devolve para o `orig_path` todas as entradas com `tag`. Devolve quantas."""
+    directory = _quarantine_dir(kind, item_id)
+    index = _quarantine_index(kind, item_id)
+    if not index:
+        return 0
+    restored = 0
+    changed = False
+    for name in list(index):
+        entry = index.get(name)
+        if not isinstance(entry, dict) or entry.get("tag") != tag:
+            continue
+        src = os.path.join(directory, name)
+        orig_path = entry.get("orig_path") or ""
+        if not orig_path or not os.path.isfile(src):
+            log.warning("quarentena: %s ausente ao restaurar tag %s", src, tag)
+            index.pop(name, None)
+            changed = True
+            continue
+        try:
+            parent = os.path.dirname(orig_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            shutil.move(src, orig_path)
+        except Exception as error:
+            log.warning("quarentena: falha ao restaurar %s -> %s: %s", src, orig_path, error)
+            continue
+        index.pop(name, None)
+        changed = True
+        restored += 1
+    if changed:
+        _quarantine_write_index(kind, item_id, index)
+    return restored
+
+
+def _quarantine_tags(kind, item_id):
+    """Tags dos arquivos presentes na quarentena do item."""
+    directory = _quarantine_dir(kind, item_id)
+    tags = set()
+    for name, entry in _quarantine_index(kind, item_id).items():
+        if not isinstance(entry, dict):
+            continue
+        if not os.path.isfile(os.path.join(directory, name)):
+            continue
+        tag = entry.get("tag")
+        if tag is not None:
+            tags.add(tag)
+    return tags
+
+
+def _arr_item_file_paths(kind, item_id, base, key):
+    if kind == "movie":
+        files = arr_request(base, key, f"/api/v3/moviefile?movieId={item_id}") or []
+    else:
+        files = arr_request(base, key, f"/api/v3/episodefile?seriesId={item_id}") or []
+    if isinstance(files, dict):
+        files = [files]
+    return [
+        entry.get("path")
+        for entry in files
+        if isinstance(entry, dict) and entry.get("path")
+    ]
+
+
+def _arr_rescan(kind, item_id, base, key):
+    if kind == "movie":
+        return arr_request(
+            base, key, "/api/v3/command", "POST",
+            {"name": "RescanMovie", "movieIds": [item_id]},
+        )
+    return arr_request(
+        base, key, "/api/v3/command", "POST",
+        {"name": "RescanSeries", "seriesId": item_id},
+    )
+
+
+def _arr_wait_missing(kind, item_id, base, key, timeout=20):
+    """Aguarda (1s) o *arr enxergar o item sem arquivo. True se conseguiu."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            if kind == "movie":
+                current = arr_request(base, key, f"/api/v3/movie/{item_id}") or {}
+                missing = not current.get("hasFile")
+            else:
+                current = arr_request(base, key, f"/api/v3/series/{item_id}") or {}
+                stats = current.get("statistics") or {}
+                missing = (_as_int(stats.get("episodeFileCount")) or 0) == 0
+        except Exception:
+            missing = False
+        if missing:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def _arr_quarantine_swap(kind, item_id, base, key, old_name, target_name):
+    """Quarentena os arquivos atuais (tag = perfil antigo) ou restaura os do
+    perfil alvo se a biblioteca estiver vazia. Devolve (quarentenados, restaurados)."""
+    paths = _arr_item_file_paths(kind, item_id, base, key)
+    quarantined = 0
+    restored = 0
+    if paths:
+        for path in paths:
+            if _quarantine_store(kind, item_id, path, old_name):
+                quarantined += 1
+        if quarantined:
+            log.warning(
+                "%s %s: %s arquivo(s) em quarentena com tag %s",
+                kind, item_id, quarantined, old_name,
+            )
+        _arr_rescan(kind, item_id, base, key)
+        _arr_wait_missing(kind, item_id, base, key)
+    elif target_name and target_name in _quarantine_tags(kind, item_id):
+        restored = _quarantine_restore(kind, item_id, target_name)
+        if restored:
+            log.warning(
+                "%s %s: %s arquivo(s) restaurados da quarentena (tag %s)",
+                kind, item_id, restored, target_name,
+            )
+            _arr_rescan(kind, item_id, base, key)
+    return quarantined, restored
+
+
 def arr_search(kind, item_id, profile=None, cancel=False):
     """Busca o item no *arr; opcionalmente troca o perfil e cancela downloads.
 
     `profile` aceita nome ("legendado"/"dublado", ciente de anime) ou id
     explicito; None busca com o perfil atual. `cancel=True` primeiro remove os
-    registros de fila do item (cancelando o download no cliente).
+    registros de fila do item (cancelando o download no cliente). Ao trocar
+    de fato o perfil, arquivos existentes vao para quarentena (ou sao
+    restaurados, se a biblioteca estiver vazia e houver versao do perfil alvo).
     """
     try:
         item_id = _as_int(item_id)
@@ -2150,11 +2336,31 @@ def arr_search(kind, item_id, profile=None, cancel=False):
         item = arr_request(base, key, f"{endpoint}/{item_id}")
         cancelled = _arr_cancel_queue(kind, item_id) if cancel else 0
         target = _arr_target_profile(kind, item, profile)
+        quarantined = 0
+        restored = 0
         if target is not None and target != _as_int(item.get("qualityProfileId")):
+            old_profile_id = _as_int(item.get("qualityProfileId"))
+            old_name = "unknown"
+            target_name = ""
+            try:
+                names = _profile_names(base, key)
+                old_name = names.get(old_profile_id) or "unknown"
+                target_name = names.get(target) or ""
+            except Exception as error:
+                log.warning("troca de perfil: nomes de perfil indisponiveis (%s)", error)
             item["qualityProfileId"] = target
             item = arr_request(base, key, f"{endpoint}/{item_id}", "PUT", item)
             if kind == "series":
                 _pack_reset_series_profile(item, target)
+            try:
+                quarantined, restored = _arr_quarantine_swap(
+                    kind, item_id, base, key, old_name, target_name,
+                )
+            except Exception as error:
+                log.warning(
+                    "troca de perfil: quarentena de %s %s falhou: %s",
+                    kind, item_id, error,
+                )
         if kind == "movie":
             command = arr_request(
                 base, key, "/api/v3/command", "POST",
@@ -2169,6 +2375,8 @@ def arr_search(kind, item_id, profile=None, cancel=False):
             "ok": True,
             "profile": item.get("qualityProfileId"),
             "cancelled": cancelled,
+            "quarantined": quarantined,
+            "restored": restored,
             "command": command.get("id"),
         }
     except ValueError as error:

@@ -8,6 +8,7 @@ isolado em diretorio temporario.
     python3 -m unittest test_arr_profile -v
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -265,6 +266,214 @@ class SeriesSwitchTests(PackDbCase):
         result = ma.arr_search("series", 2, profile="dublado")
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["profile"], 10)
+
+
+class QuarantineFakeArr:
+    """Mocka arr_request para a troca de perfil com quarentena."""
+
+    PROFILES = [
+        {"id": 7, "name": "Legendado"},
+        {"id": 8, "name": "Dublado"},
+        {"id": 9, "name": "Dublado"},
+    ]
+
+    def __init__(self, movie_path=None, episode_path=None,
+                 movie_profile=7, series_profile=7):
+        self.calls = []
+        self.movie = {
+            "id": 1, "qualityProfileId": movie_profile, "title": "Movie",
+            "hasFile": bool(movie_path),
+        }
+        self.series = {
+            "id": 2, "tvdbId": 100, "qualityProfileId": series_profile,
+            "seriesType": "standard", "title": "Series",
+            "statistics": {"episodeFileCount": 1 if episode_path else 0},
+        }
+        self.movie_path = movie_path
+        self.episode_path = episode_path
+        self.movie_has_file = bool(movie_path)
+        self.series_has_file = bool(episode_path)
+
+    def __call__(self, base, key, path, method="GET", payload=None, timeout=90):
+        self.calls.append((method, path, payload))
+        if method == "GET" and path == "/api/v3/qualityprofile":
+            return self.PROFILES
+        if method == "GET" and path.startswith("/api/v3/moviefile"):
+            return [{"id": 5, "path": self.movie_path}] if self.movie_has_file else []
+        if method == "GET" and path.startswith("/api/v3/episodefile"):
+            return [{"id": 6, "path": self.episode_path}] if self.series_has_file else []
+        if method == "GET" and path.startswith("/api/v3/queue"):
+            return {"records": []}
+        if method == "GET" and path == "/api/v3/movie/1":
+            return self.movie
+        if method == "GET" and path == "/api/v3/series/2":
+            return self.series
+        if method == "PUT":
+            if "/api/v3/movie/" in path:
+                self.movie.update(payload)
+                return payload
+            self.series.update(payload)
+            return payload
+        if method == "POST" and path == "/api/v3/command":
+            name = (payload or {}).get("name")
+            if name == "RescanMovie":
+                self.movie_has_file = False
+                self.movie["hasFile"] = False
+            elif name == "RescanSeries":
+                self.series_has_file = False
+                self.series["statistics"] = {"episodeFileCount": 0}
+            return {"id": 55}
+        raise AssertionError(f"unexpected call: {method} {path}")
+
+    def commands(self):
+        return [
+            payload for method, path, payload in self.calls
+            if method == "POST" and path == "/api/v3/command"
+        ]
+
+
+class QuarantineCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="quarantine-test-")
+        self._old_request, self._old_key = ma.arr_request, ma.arr_key
+        self._old_root = ma.MEDIA_QUARANTINE_ROOT
+        ma.MEDIA_QUARANTINE_ROOT = self.tmp
+        ma.arr_key = lambda config: "fake-key"
+        ma._quality_profiles_cache.clear()
+
+    def tearDown(self):
+        ma.arr_request, ma.arr_key = self._old_request, self._old_key
+        ma.MEDIA_QUARANTINE_ROOT = self._old_root
+        ma._quality_profiles_cache.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _file(self, rel, content="video"):
+        path = os.path.join(self.tmp, "library", rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(content.encode())
+        return path
+
+
+class MovieQuarantineTests(QuarantineCase):
+    def test_troca_com_arquivo_move_para_quarentena(self):
+        path = self._file("movies/Movie (2020)/Movie.mkv", "legendado")
+        fake = QuarantineFakeArr(movie_path=path)
+        ma.arr_request = fake
+        result = ma.arr_search("movie", 1, profile="dublado")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["profile"], 8)
+        self.assertEqual(result["quarantined"], 1)
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["command"], 55)
+        self.assertFalse(os.path.exists(path))
+        qdir = os.path.join(self.tmp, "movie", "1")
+        stored = os.path.join(qdir, "Legendado__Movie.mkv")
+        self.assertTrue(os.path.isfile(stored))
+        with open(os.path.join(qdir, "index.json"), encoding="utf-8") as handle:
+            index = json.load(handle)
+        entry = index["Legendado__Movie.mkv"]
+        self.assertEqual(entry["orig_path"], path)
+        self.assertEqual(entry["tag"], "Legendado")
+        self.assertIsInstance(entry["moved_at"], float)
+        self.assertEqual(ma._quarantine_tags("movie", 1), {"Legendado"})
+        self.assertEqual(fake.commands(), [
+            {"name": "RescanMovie", "movieIds": [1]},
+            {"name": "MoviesSearch", "movieIds": [1]},
+        ])
+
+    def test_biblioteca_vazia_restaura_quarentena_do_destino(self):
+        path = self._file("movies/Movie (2020)/Movie.mkv", "legendado")
+        stored = ma._quarantine_store("movie", 1, path, "Legendado")
+        self.assertTrue(os.path.isfile(stored))
+        fake = QuarantineFakeArr(movie_path=None, movie_profile=8)
+        ma.arr_request = fake
+        result = ma.arr_search("movie", 1, profile="legendado")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["profile"], 7)
+        self.assertEqual(result["quarantined"], 0)
+        self.assertEqual(result["restored"], 1)
+        self.assertTrue(os.path.isfile(path))
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "legendado")
+        self.assertFalse(os.path.exists(stored))
+        self.assertEqual(ma._quarantine_index("movie", 1), {})
+        self.assertEqual(ma._quarantine_tags("movie", 1), set())
+        self.assertEqual(fake.commands(), [
+            {"name": "RescanMovie", "movieIds": [1]},
+            {"name": "MoviesSearch", "movieIds": [1]},
+        ])
+
+    def test_quarentena_de_outro_perfil_nao_restaura(self):
+        path = self._file("movies/Movie (2020)/Movie.mkv", "dublado")
+        ma._quarantine_store("movie", 1, path, "Dublado")
+        fake = QuarantineFakeArr(movie_path=None, movie_profile=8)
+        ma.arr_request = fake
+        result = ma.arr_search("movie", 1, profile="legendado")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["restored"], 0)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(fake.commands(), [
+            {"name": "MoviesSearch", "movieIds": [1]},
+        ])
+
+    def test_mesmo_perfil_nao_move_nem_rescan(self):
+        path = self._file("movies/Movie (2020)/Movie.mkv", "legendado")
+        fake = QuarantineFakeArr(movie_path=path, movie_profile=8)
+        ma.arr_request = fake
+        result = ma.arr_search("movie", 1, profile="dublado")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["quarantined"], 0)
+        self.assertEqual(result["restored"], 0)
+        self.assertTrue(os.path.isfile(path))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "movie")))
+        self.assertEqual(fake.commands(), [
+            {"name": "MoviesSearch", "movieIds": [1]},
+        ])
+        self.assertFalse(any(
+            method == "PUT" or path.startswith("/api/v3/moviefile")
+            or path.startswith("/api/v3/qualityprofile")
+            for method, path, _ in fake.calls
+        ))
+
+
+class SeriesQuarantineTests(PackDbCase):
+    def setUp(self):
+        super().setUp()
+        self.qroot = tempfile.mkdtemp(prefix="quarantine-test-")
+        self._old_request, self._old_key = ma.arr_request, ma.arr_key
+        self._old_root = ma.MEDIA_QUARANTINE_ROOT
+        ma.MEDIA_QUARANTINE_ROOT = self.qroot
+        ma.arr_key = lambda config: "fake-key"
+        ma._quality_profiles_cache.clear()
+
+    def tearDown(self):
+        ma.arr_request, ma.arr_key = self._old_request, self._old_key
+        ma.MEDIA_QUARANTINE_ROOT = self._old_root
+        ma._quality_profiles_cache.clear()
+        shutil.rmtree(self.qroot, ignore_errors=True)
+        super().tearDown()
+
+    def test_serie_troca_move_episodios(self):
+        path = os.path.join(self.qroot, "library", "Series", "Season 1", "S01E01.mkv")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(b"ep")
+        fake = QuarantineFakeArr(episode_path=path)
+        ma.arr_request = fake
+        result = ma.arr_search("series", 2, profile="dublado")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["profile"], 9)
+        self.assertEqual(result["quarantined"], 1)
+        self.assertEqual(result["restored"], 0)
+        self.assertFalse(os.path.exists(path))
+        stored = os.path.join(self.qroot, "series", "2", "Legendado__S01E01.mkv")
+        self.assertTrue(os.path.isfile(stored))
+        self.assertEqual(ma._quarantine_tags("series", 2), {"Legendado"})
+        self.assertEqual(fake.commands(), [
+            {"name": "RescanSeries", "seriesId": 2},
+            {"name": "SeriesSearch", "seriesId": 2},
+        ])
 
 
 if __name__ == "__main__":
