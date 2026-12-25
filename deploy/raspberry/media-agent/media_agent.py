@@ -2009,52 +2009,177 @@ def arr_check(kind, item_id):
         return {"ok": False, "error": f"{type(error).__name__}: {error}"}
 
 
-def arr_search(kind, item_id, profile=None):
-    try:
+def _arr_anime(kind, item):
+    """True se o item e anime (perfil atual, seriesType ou caminho raiz)."""
+    current = _as_int(item.get("qualityProfileId"))
+    if kind == "movie":
+        return current in (RADARR_ANIME_LEGENDADO_PROFILE, RADARR_ANIME_DUBBED_PROFILE)
+    return (
+        item.get("seriesType") == "anime"
+        or "/animes" in (item.get("rootFolderPath") or "").lower()
+        or current in (SONARR_ANIME_LEGENDADO_PROFILE, SONARR_ANIME_DUBBED_PROFILE)
+    )
+
+
+def _arr_target_profile(kind, item, profile):
+    """Id do perfil alvo a partir de nome ("legendado"/"dublado", ciente de
+    anime) ou de id explicito. None = nao mudar perfil. Nome desconhecido
+    levanta ValueError."""
+    if profile is None:
+        return None
+    explicit = _as_int(profile)
+    if explicit is not None:
+        return explicit
+    name = _norm_text(profile)
+    anime = _arr_anime(kind, item)
+    if "dublado" in name:
         if kind == "movie":
-            key = arr_key(RADARR_CONFIG)
-            item = arr_request(RADARR_URL, key, f"/api/v3/movie/{int(item_id)}")
-            if profile is not None:
-                item["qualityProfileId"] = int(profile)
-                item = arr_request(RADARR_URL, key, f"/api/v3/movie/{int(item_id)}", "PUT", item)
-            command = arr_request(RADARR_URL, key, "/api/v3/command", "POST", {"name": "MoviesSearch", "movieIds": [int(item_id)]})
+            return RADARR_ANIME_DUBBED_PROFILE if anime else RADARR_DUBBED_PROFILE
+        return SONARR_ANIME_DUBBED_PROFILE if anime else SONARR_DUBBED_PROFILE
+    if "legendado" in name or "original" in name:
+        if kind == "movie":
+            return RADARR_ANIME_LEGENDADO_PROFILE if anime else RADARR_ORIGINAL_PROFILE
+        return SONARR_ANIME_LEGENDADO_PROFILE if anime else SONARR_ORIGINAL_PROFILE
+    raise ValueError("perfil invalido")
+
+
+def _arr_cancel_queue(kind, item_id):
+    """Remove os registros de fila do item, cancelando tambem o download no
+    cliente. Devolve quantos registros removeu. `removeFromClient=true` faz o
+    Radarr/Sonarr tirar o torrent do qBittorrent; o release nao vai para a
+    blacklist (assim o usuario pode voltar ao perfil anterior sem perde-lo)."""
+    item_id = _as_int(item_id)
+    if item_id is None:
+        return 0
+    if kind == "movie":
+        base, config = RADARR_URL, RADARR_CONFIG
+    else:
+        base, config = SONARR_URL, SONARR_CONFIG
+    key = arr_key(config)
+    if not key:
+        return 0
+    payload = _safe_arr_request(
+        base, key,
+        "/api/v3/queue?page=1&pageSize=250"
+        "&includeUnknownMovieItems=false&includeUnknownSeriesItems=false",
+        20, {},
+    )
+    cancelled = 0
+    for record in payload.get("records") or []:
+        if _record_item_id(record, kind) != item_id:
+            continue
+        record_id = _as_int(record.get("id"))
+        if record_id is None:
+            continue
+        try:
+            arr_request(
+                base, key,
+                f"/api/v3/queue/{record_id}?removeFromClient=true&addToBlacklist=false",
+                "DELETE",
+            )
+            cancelled += 1
+        except Exception:
+            continue
+    return cancelled
+
+
+# Status que valem nova busca depois de trocar o perfil da serie.
+# (complete/waiting_finale/ignored continuam como estao.)
+PACK_PROFILE_RESET_STATUSES = (
+    "queued", "searching", "pack_found", "downloading",
+    "importing", "incomplete", "no_pack",
+)
+
+
+def _pack_reset_series_profile(series, profile_id):
+    """Reenfileira os packs da temporada depois de trocar o perfil da serie.
+
+    O worker guarda releases em cache sob o perfil antigo; invalidar o cache e
+    zerar as tentativas faz o proximo tick buscar de novo com o perfil novo.
+    Uma busca ja rodando na thread pode terminar antes de notar (mesma corrida
+    do `pack_retry`).
+    """
+    tvdb_id = _as_int((series or {}).get("tvdbId"))
+    if not tvdb_id:
+        return 0
+    series_id = _as_int((series or {}).get("id"))
+    if series_id:
+        stale = [key for key in _pack_release_cache if _as_int(key[0]) == series_id]
+        for key in stale:
+            _pack_release_cache.pop(key, None)
+    rows = _db_rows("SELECT * FROM pack_jobs WHERE tvdb_id = ?", (tvdb_id,))
+    reset = 0
+    for row in rows:
+        if row["status"] not in PACK_PROFILE_RESET_STATUSES:
+            continue
+        _pack_job_update(
+            row["key"], status="queued", attempts=0, error="", next_attempt_at=None,
+            profile_id=profile_id,
+            release_guid=None, release_indexer_id=None, release_title=None,
+            release_size=None, release_seeders=None, release_quality=None,
+            last_checked_at=_now_iso(),
+            meta_patch={
+                "grabbedAt": None, "progress": None, "dryRun": False,
+                "acceptSingle": False, "queueState": None,
+            },
+        )
+        reset += 1
+    return reset
+
+
+def arr_search(kind, item_id, profile=None, cancel=False):
+    """Busca o item no *arr; opcionalmente troca o perfil e cancela downloads.
+
+    `profile` aceita nome ("legendado"/"dublado", ciente de anime) ou id
+    explicito; None busca com o perfil atual. `cancel=True` primeiro remove os
+    registros de fila do item (cancelando o download no cliente).
+    """
+    try:
+        item_id = _as_int(item_id)
+        if item_id is None:
+            return {"ok": False, "error": "id invalido"}
+        if kind == "movie":
+            base, config, endpoint = RADARR_URL, RADARR_CONFIG, "/api/v3/movie"
         elif kind == "series":
-            key = arr_key(SONARR_CONFIG)
-            item = arr_request(SONARR_URL, key, f"/api/v3/series/{int(item_id)}")
-            if profile is not None:
-                item["qualityProfileId"] = int(profile)
-                item = arr_request(SONARR_URL, key, f"/api/v3/series/{int(item_id)}", "PUT", item)
-            command = arr_request(SONARR_URL, key, "/api/v3/command", "POST", {"name": "SeriesSearch", "seriesId": int(item_id)})
+            base, config, endpoint = SONARR_URL, SONARR_CONFIG, "/api/v3/series"
         else:
             return {"ok": False, "error": "kind invalido"}
-        return {"ok": True, "profile": item.get("qualityProfileId"), "command": command.get("id")}
+        key = arr_key(config)
+        if not key:
+            return {"ok": False, "error": "API key do *arr nao encontrada"}
+        item = arr_request(base, key, f"{endpoint}/{item_id}")
+        cancelled = _arr_cancel_queue(kind, item_id) if cancel else 0
+        target = _arr_target_profile(kind, item, profile)
+        if target is not None and target != _as_int(item.get("qualityProfileId")):
+            item["qualityProfileId"] = target
+            item = arr_request(base, key, f"{endpoint}/{item_id}", "PUT", item)
+            if kind == "series":
+                _pack_reset_series_profile(item, target)
+        if kind == "movie":
+            command = arr_request(
+                base, key, "/api/v3/command", "POST",
+                {"name": "MoviesSearch", "movieIds": [item_id]},
+            )
+        else:
+            command = arr_request(
+                base, key, "/api/v3/command", "POST",
+                {"name": "SeriesSearch", "seriesId": item_id},
+            )
+        return {
+            "ok": True,
+            "profile": item.get("qualityProfileId"),
+            "cancelled": cancelled,
+            "command": command.get("id"),
+        }
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
     except Exception as error:
         return {"ok": False, "error": f"{type(error).__name__}: {error}"}
 
 
 def arr_switch(kind, item_id):
-    try:
-        if kind == "movie":
-            key = arr_key(RADARR_CONFIG)
-            item = arr_request(RADARR_URL, key, f"/api/v3/movie/{int(item_id)}")
-            current = _as_int(item.get("qualityProfileId"))
-            anime = current in (RADARR_ANIME_LEGENDADO_PROFILE, RADARR_ANIME_DUBBED_PROFILE)
-            profile = RADARR_ANIME_LEGENDADO_PROFILE if anime else RADARR_ORIGINAL_PROFILE
-        elif kind == "series":
-            key = arr_key(SONARR_CONFIG)
-            item = arr_request(SONARR_URL, key, f"/api/v3/series/{int(item_id)}")
-            current = _as_int(item.get("qualityProfileId"))
-            anime = (
-                item.get("seriesType") == "anime"
-                or "/animes" in (item.get("rootFolderPath") or "").lower()
-                or current in (SONARR_ANIME_LEGENDADO_PROFILE, SONARR_ANIME_DUBBED_PROFILE)
-            )
-            profile = SONARR_ANIME_LEGENDADO_PROFILE if anime else SONARR_ORIGINAL_PROFILE
-        else:
-            return {"ok": False, "error": "kind invalido"}
-        return arr_search(kind, item_id, profile)
-    except Exception as error:
-        return {"ok": False, "error": f"{type(error).__name__}: {error}"}
+    """Legado: troca para o perfil Legendado (ciente de anime) e busca."""
+    return arr_search(kind, item_id, "legendado")
 
 
 _AUDIO_LANG_ALIASES = {
@@ -4251,7 +4376,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, arr_check(body.get("kind"), body.get("id")))
         elif self.path.startswith("/arr/search"):
             body = self._read_json()
-            self._json(200, arr_search(body.get("kind"), body.get("id")))
+            profile = str(body.get("profile") or "").strip().lower() or None
+            self._json(200, arr_search(
+                body.get("kind"), body.get("id"),
+                profile=profile, cancel=bool(body.get("cancel")),
+            ))
         elif self.path.startswith("/arr/switch"):
             body = self._read_json()
             self._json(200, arr_switch(body.get("kind"), body.get("id")))

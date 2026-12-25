@@ -37,6 +37,7 @@ Rotas públicas:
     POST /api/v1/requests/accept-single {key | tvdbId+season}
     POST /api/v1/requests/hide    {key}
     POST /api/v1/requests/profile {kind, id, profile: legendado|dublado}
+         troca o perfil, cancela o download em andamento e busca de novo
     GET  /api/v1/notifications    ?limit=&unread=
     POST /api/v1/notifications/read     {id}
     POST /api/v1/notifications/read-all
@@ -2701,20 +2702,27 @@ def make_handler(services: Services, public: bool):
             if kind not in ("movie", "series"):
                 raise ApiError(400, "invalid_item", "use kind movie ou series")
             profile = str(body.get("profile") or "").strip().lower()
-            if profile == "legendado":
-                data = services.media_agent.post(
-                    "/arr/switch", {"kind": kind, "id": item_id}, timeout=30
-                )
-            elif profile == "dublado":
-                target = 8 if kind == "movie" else 9
-                data = services.media_agent.post(
-                    "/arr/search",
-                    {"kind": kind, "id": item_id, "profile": target},
-                    timeout=30,
-                )
-            else:
+            if profile not in ("legendado", "dublado"):
                 raise ApiError(400, "invalid_profile", "use legendado ou dublado")
-            self._send(200, {"ok": bool(data.get("ok")), "profile": data.get("profile")})
+            # O media-agent resolve o perfil (anime incluso), cancela o download
+            # em andamento e dispara a busca de novo com o perfil novo.
+            data = services.media_agent.post(
+                "/arr/search",
+                {"kind": kind, "id": item_id, "profile": profile, "cancel": True},
+                timeout=30,
+            )
+            if not data.get("ok"):
+                raise ApiError(
+                    502, "arr_error",
+                    str(data.get("error") or "falha ao trocar o perfil"),
+                )
+            with arr_cache_lock:
+                arr_cache.pop("data", None)
+            self._send(200, {
+                "ok": True,
+                "profile": data.get("profile"),
+                "cancelled": data.get("cancelled") or 0,
+            })
 
         def _house(self) -> None:
             self._identity()

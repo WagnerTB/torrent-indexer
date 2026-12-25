@@ -792,6 +792,32 @@ class BffTest(unittest.TestCase):
         )
         self.assertEqual(status, 200, data)
         self.assertTrue(data["ok"])
+        enviado = FakeMediaAgent.last["/arr/search"]
+        self.assertEqual(enviado["kind"], "series")
+        self.assertEqual(enviado["id"], 1399)
+        self.assertEqual(enviado["profile"], "legendado")
+        self.assertTrue(enviado["cancel"])
+
+    def test_trocar_perfil_dublado(self):
+        token, _ = self.login()
+        status, data = http(
+            "POST", f"{self.public_url}/api/v1/requests/profile",
+            {"kind": "movie", "id": 1, "profile": "dublado"}, token=token,
+        )
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        enviado = FakeMediaAgent.last["/arr/search"]
+        self.assertEqual(enviado["profile"], "dublado")
+        self.assertTrue(enviado["cancel"])
+
+    def test_trocar_perfil_invalido(self):
+        token, _ = self.login()
+        status, data = http(
+            "POST", f"{self.public_url}/api/v1/requests/profile",
+            {"kind": "movie", "id": 1, "profile": "ingles"}, token=token,
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(data["code"], "invalid_profile")
 
     def test_pedidos_sem_vincular(self):
         token, _ = self.login()
